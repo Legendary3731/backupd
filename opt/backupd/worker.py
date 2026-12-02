@@ -13,6 +13,10 @@ VM_LOCKS = {}
 
 log = get_logger("worker")
 
+# Stockage Proxmox des sauvegardes et son dossier de dumps (réglables par le service systemd).
+STORAGE = os.environ.get("BACKUPD_STORAGE", "local")
+DUMP_DIR = os.environ.get("BACKUPD_DUMP_DIR", "/var/lib/vz/dump")
+
 ARCHIVE_RE = re.compile(r"archive '([^']+)'")
 
 
@@ -77,7 +81,7 @@ def run_worker():
                             "vzdump", str(vmid),
                             "--mode", "snapshot",
                             "--compress", "zstd",
-                            "--storage", "local",
+                            "--storage", STORAGE,
                         ],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
@@ -126,7 +130,7 @@ def run_worker():
                 # ---------------- DELETE ----------------
                 elif action == "delete":
                     bid = job["backup_id"]
-                    path = os.path.join("/var/lib/vz/dump", bid)
+                    path = os.path.join(DUMP_DIR, bid)
 
                     state = load(vmid)
                     state["backups"] = [

@@ -14,7 +14,7 @@ from security import (
 )
 
 from state import load, save
-from worker import job_queue, start_worker
+from worker import DUMP_DIR, job_queue, start_worker
 from logger import get_logger
 
 app = FastAPI()
@@ -140,8 +140,8 @@ def list_backups(
     state = load(vmid)
 
     dump_files = (
-        glob(f"/var/lib/vz/dump/vzdump-lxc-{vmid}-*.tar.zst") +
-        glob(f"/var/lib/vz/dump/vzdump-qemu-{vmid}-*.vma.zst")
+        glob(f"{DUMP_DIR}/vzdump-lxc-{vmid}-*.tar.zst") +
+        glob(f"{DUMP_DIR}/vzdump-qemu-{vmid}-*.vma.zst")
     )
 
     fs_files = {os.path.basename(path): path for path in dump_files}

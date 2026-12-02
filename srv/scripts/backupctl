@@ -1,6 +1,6 @@
 #!/bin/bash
 
-API="http://192.168.254.253:8080"
+API="${BACKUPD_API:-http://172.1.10.2:8080}"
 
 CRED_FILE="/etc/backupctl/credentials"
 
