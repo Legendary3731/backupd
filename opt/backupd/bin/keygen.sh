@@ -20,6 +20,9 @@ chmod 700 "$SNIPPET_DIR"
 #####################################################################
 
 die()     { echo "❌ $1" >&2; exit 1; }
+
+# Fichiers lus par le service, qui tourne sous le compte « backupd » (s'il existe).
+au_service() { if id backupd >/dev/null 2>&1; then chown backupd:backupd "$@"; fi; }
 info()    { echo "▶ $1"; }
 success() { echo "✅ $1"; }
 warn()    { echo "⚠️  $1"; }
@@ -93,6 +96,7 @@ VMIDS=$(expand_ids "$1")
 
 [ -f "$KEYS_FILE" ] || echo "{}" > "$KEYS_FILE"
 chmod 600 "$KEYS_FILE"
+au_service "$KEYS_FILE"
 
 #####################################################################
 # MAIN LOOP
@@ -134,6 +138,7 @@ for VMID in $VMIDS; do
 
   mv "$tmp" "$KEYS_FILE"
   chmod 600 "$KEYS_FILE"
+  au_service "$KEYS_FILE"
 
   success "Clé générée pour $TYPE $VMID"
 
