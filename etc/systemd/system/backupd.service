@@ -1,0 +1,31 @@
+# Exemple : l'installation sur un nœud (Provern, infra/proxmox/backupd-install.sh)
+# écrit sa propre unité avec les adresses du labo.
+[Unit]
+Description=BackupD (sauvegardes des CT à la demande)
+After=network-online.target pveproxy.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/backupd
+Environment=BACKUPD_STORAGE=local
+Environment=BACKUPD_DUMP_DIR=/var/lib/vz/dump
+Environment=BACKUPD_POOL=backupd
+Environment=BACKUPD_PVE_TOKEN_ID=backupd@pve!worker
+Environment=BACKUPD_PVE_TOKEN_FILE=/opt/backupd/config/pve-token
+Environment=BACKUPD_PVE_CA=/opt/backupd/config/pve-ca.pem
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 192.168.254.253 --port 8080 --no-server-header --ssl-keyfile /opt/backupd/tls/backupd.key --ssl-certfile /opt/backupd/tls/backupd.crt
+Restart=on-failure
+# Compte sans privilège : les actions passent par l'API Proxmox (token limité).
+User=backupd
+Group=backupd
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/backupd/config /var/lib/backupd /var/log/backupd
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

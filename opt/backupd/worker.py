@@ -1,12 +1,10 @@
-import glob
-import json
 import queue
 import threading
-import subprocess
 import time
 import os
 import re
 
+from pve import Pve
 from state import STATE_DIR, load, save
 from logger import get_logger
 
@@ -58,50 +56,32 @@ def recover_interrupted():
 # Stockage Proxmox des sauvegardes et son dossier de dumps (réglables par le service systemd).
 STORAGE = os.environ.get("BACKUPD_STORAGE", "local")
 DUMP_DIR = os.environ.get("BACKUPD_DUMP_DIR", "/var/lib/vz/dump")
+# Pool où remettre une VM restaurée qui n'existe plus (le token n'a de droits que là).
+POOL = os.environ.get("BACKUPD_POOL") or None
+
+_PVE = None
 
 
-def vm_pool(vmid: int) -> str | None:
-    """Pool Proxmox de la VM. `pct destroy` et `qm destroy` l'en retirent : la
-    restauration l'y remet (`--pool`), sinon un client limité au pool (le portail)
-    perdrait la VM. Une lecture impossible fait échouer la restauration avant
-    toute destruction."""
-    out = subprocess.run(
-        ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    for res in json.loads(out):
-        if res.get("vmid") == vmid:
-            return res.get("pool") or None
-    return None
+def pve() -> Pve:
+    """Client de l'API Proxmox, créé au premier job (token lu à ce moment-là)."""
+    global _PVE
+    if _PVE is None:
+        _PVE = Pve.from_env()
+    return _PVE
 
-
-def vm_dumps(vmid: int) -> list[str]:
-    """Fichiers de sauvegarde de la VM dans le dossier de dumps."""
-    return (
-        glob.glob(os.path.join(DUMP_DIR, f"vzdump-lxc-{vmid}-*.tar.zst"))
-        + glob.glob(os.path.join(DUMP_DIR, f"vzdump-qemu-{vmid}-*.vma.zst"))
-    )
 
 ARCHIVE_RE = re.compile(r"archive '([^']+)'")
 
 
-def extract_backup_config(bid: str) -> dict:
-    try:
-        result = subprocess.run(
-            ["pvesm", "extractconfig", bid],
-            capture_output=True, text=True, check=True
-        )
-    except subprocess.CalledProcessError as e:
-        log.warning(f"bid={bid} extractconfig=fail reason={e.stderr.strip()}")
-        return {}
-
+def parse_config(text: str) -> dict:
+    """Configuration d'une sauvegarde (`vzdump/extractconfig`), section principale."""
     config = {}
-    for line in result.stdout.splitlines():
+    for line in text.splitlines():
+        if line.startswith("["):  # instantanés : hors de la configuration courante
+            break
         if ":" in line and not line.startswith("#"):
             key, _, value = line.partition(":")
             config[key.strip()] = value.strip()
-
-    log.info(f"bid={bid} extractconfig=ok keys={list(config.keys())}")
     return config
 
 
@@ -156,40 +136,28 @@ def process_job(job):
         }
 
         try:
+            api = pve()
+
             # ---------------- CREATE ----------------
             if action == "create":
-                proc = subprocess.Popen(
-                    [
-                        "vzdump", str(vmid),
-                        "--mode", "snapshot",
-                        "--compress", "zstd",
-                        "--storage", STORAGE,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
+                dump = {"path": None}
 
-                dump_path = None
-
-                for line in proc.stdout:
-                    if dump_path is None:
+                def follow(line):
+                    if dump["path"] is None:
                         m = ARCHIVE_RE.search(line)
                         if m:
-                            dump_path = m.group(1)
-                            log.info(f"vmid={vmid} action=create file={dump_path} status=writing")
+                            dump["path"] = m.group(1)
+                            log.info(f"vmid={vmid} action=create file={dump['path']} status=writing")
                             s = load(vmid)
-                            s["jobs"]["current"]["file"] = dump_path
+                            s["jobs"]["current"]["file"] = dump["path"]
                             save(vmid, s)
-
-                    if dump_path and os.path.exists(dump_path):
+                    if dump["path"] and os.path.exists(dump["path"]):
                         s = load(vmid)
-                        s["jobs"]["current"]["current_size"] = os.path.getsize(dump_path)
+                        s["jobs"]["current"]["current_size"] = os.path.getsize(dump["path"])
                         save(vmid, s)
 
-                rc = proc.wait()
-                if rc != 0:
-                    raise RuntimeError(f"vzdump exited with code {rc}")
+                api.wait(api.vzdump(vmid, STORAGE), follow)
+                dump_path = dump["path"]
 
                 if not dump_path or not os.path.exists(dump_path):
                     raise RuntimeError("dump file not found after vzdump")
@@ -213,36 +181,33 @@ def process_job(job):
             # ---------------- DELETE ----------------
             elif action == "delete":
                 bid = job["backup_id"]
-                path = os.path.join(DUMP_DIR, bid)
+
+                if os.path.exists(os.path.join(DUMP_DIR, bid)):
+                    api.delete_volume(STORAGE, f"{STORAGE}:backup/{bid}")
+                    log.info(f"vmid={vmid} action=delete status=done file={bid}")
+                else:
+                    log.warning(f"vmid={vmid} action=delete file={bid} reason=file_not_found")
 
                 state = load(vmid)
                 state["backups"] = [
                     b for b in state.get("backups", [])
                     if b["file"] != bid
                 ]
-
-                if os.path.exists(path):
-                    os.remove(path)
-                    log.info(f"vmid={vmid} action=delete status=done file={bid}")
-                else:
-                    log.warning(f"vmid={vmid} action=delete file={bid} reason=file_not_found")
-
                 save(vmid, state)
 
             # ---------------- PURGE ----------------
             # Toutes les sauvegardes de la VM (VM supprimée : son VMID pourra être
-            # redonné, ses sauvegardes ne doivent pas suivre).
+            # redonné, ses sauvegardes ne doivent pas suivre). Proxmox retire avec
+            # chaque archive son journal (.log) et ses notes (.notes).
             elif action == "purge":
-                removed = len(vm_dumps(vmid))
-                # Sauvegardes, journaux (.log) et notes (.notes) de vzdump.
-                for kind in ("lxc", "qemu"):
-                    for path in glob.glob(os.path.join(DUMP_DIR, f"vzdump-{kind}-{vmid}-*")):
-                        os.remove(path)
+                volids = api.backups(STORAGE, vmid)
+                for volid in volids:
+                    api.delete_volume(STORAGE, volid)
                 state = load(vmid)
                 state["backups"] = []
                 save(vmid, state)
-                result["removed"] = removed
-                log.info(f"vmid={vmid} action=purge status=done removed={removed}")
+                result["removed"] = len(volids)
+                log.info(f"vmid={vmid} action=purge status=done removed={len(volids)}")
 
             # ---------------- RESTORE ----------------
             elif action == "restore":
@@ -255,10 +220,10 @@ def process_job(job):
                 if not (is_lxc or is_qemu or is_pbs):
                     raise RuntimeError(f"unknown backup type for bid={bid}")
 
-                bid_full = bid if is_pbs else f"{STORAGE}:backup/{bid}"
-                vm_type = "lxc" if is_lxc else "kvm"
+                volid = bid if is_pbs else f"{STORAGE}:backup/{bid}"
+                kind = "lxc" if is_lxc else "qemu"
 
-                cfg = extract_backup_config(bid_full)
+                cfg = parse_config(api.extract_config(volid))
                 storage = get_storage_from_config(cfg, is_lxc)
 
                 if not storage:
@@ -266,59 +231,24 @@ def process_job(job):
                         f"impossible de déterminer le stockage depuis la config de {bid}"
                     )
 
-                pool = vm_pool(vmid)
-                pool_args = ["--pool", pool] if pool else []
+                # Restauration par-dessus la VM (force) : elle garde son pool. Une VM
+                # qui n'existe plus revient dans le pool de BackupD, seul endroit où le
+                # token peut la créer. Une lecture impossible arrête tout avant l'arrêt.
+                guest = api.guest(vmid)
+                pool = (guest or {}).get("pool") or POOL
 
-                log.info(f"vmid={vmid} action=restore type={vm_type} storage={storage} pool={pool} file={bid}")
+                log.info(f"vmid={vmid} action=restore type={kind} storage={storage} pool={pool} file={bid}")
 
-                if is_lxc:
+                if guest and api.status(kind, vmid) == "running":
                     log.info(f"vmid={vmid} action=restore step=stop")
-                    subprocess.run(["pct", "stop", str(vmid)], check=False)
+                    api.power(kind, vmid, "stop")
 
-                    log.info(f"vmid={vmid} action=restore step=destroy")
-                    subprocess.run(["pct", "destroy", str(vmid)], check=False)
+                log.info(f"vmid={vmid} action=restore step=restore")
+                api.restore(kind, vmid, volid, storage, pool, live=is_pbs)
 
-                    log.info(f"vmid={vmid} action=restore step=restore")
-                    subprocess.run(
-                        ["pct", "restore", str(vmid), bid_full,
-                         "--storage", storage,
-                         "--force",
-                         "--unique", "0", *pool_args],
-                        check=True
-                    )
-
+                if not is_pbs:  # live-restore démarre la VM lui-même
                     log.info(f"vmid={vmid} action=restore step=start")
-                    subprocess.run(["pct", "start", str(vmid)], check=True)
-
-                else:
-                    log.info(f"vmid={vmid} action=restore step=stop")
-                    subprocess.run(["qm", "stop", str(vmid)], check=False)
-
-                    log.info(f"vmid={vmid} action=restore step=destroy")
-                    subprocess.run(["qm", "destroy", str(vmid)], check=False)
-
-                    if is_pbs:
-                        log.info(f"vmid={vmid} action=restore step=live_restore (PBS)")
-                        subprocess.run(
-                            ["qmrestore", bid, str(vmid),
-                             "--storage", storage,
-                             "--force",
-                             "--unique", "0",
-                             "--live-restore", *pool_args],
-                            check=True
-                        )
-                    else:
-                        log.info(f"vmid={vmid} action=restore step=restore")
-                        subprocess.run(
-                            ["qmrestore", bid_full, str(vmid),
-                             "--storage", storage,
-                             "--force",
-                             "--unique", "0", *pool_args],
-                            check=True
-                        )
-
-                        log.info(f"vmid={vmid} action=restore step=start")
-                        subprocess.run(["qm", "start", str(vmid)], check=True)
+                    api.power(kind, vmid, "start")
 
                 elapsed = round(time.time() - t_start, 1)
                 log.info(f"vmid={vmid} action=restore status=done file={bid} elapsed={elapsed}s")

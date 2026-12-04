@@ -20,6 +20,9 @@ MAX_AGE_DAYS="${1:-30}"
 #####################################################################
 
 die()     { echo "❌ $1" >&2; exit 1; }
+
+# Fichiers lus par le service, qui tourne sous le compte « backupd » (s'il existe).
+au_service() { if id backupd >/dev/null 2>&1; then chown backupd:backupd "$@"; fi; }
 info()    { echo "▶ $1"; }
 success() { echo "✅ $1"; }
 warn()    { echo "⚠️  $1"; }
@@ -63,6 +66,7 @@ purge_vmid() {
   jq --arg v "$vmid" 'del(.[$v])' "$KEYS_FILE" > "$tmp"
   mv "$tmp" "$KEYS_FILE"
   chmod 600 "$KEYS_FILE"
+  au_service "$KEYS_FILE"
   info "VMID $vmid supprimé de keys.json"
 
   # Suppression dans config.json (overrides uniquement)
@@ -70,6 +74,8 @@ purge_vmid() {
     tmp=$(mktemp)
     jq --arg v "$vmid" 'del(.overrides[$v])' "$CONFIG_FILE" > "$tmp"
     mv "$tmp" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+    au_service "$CONFIG_FILE"
     info "VMID $vmid supprimé des overrides de config.json"
   fi
 

@@ -16,6 +16,9 @@ DAYS="${DAYS:-1825}"
 
 die() { echo "❌ $1" >&2; exit 1; }
 
+# Fichiers lus par le service, qui tourne sous le compte « backupd » (s'il existe).
+au_service() { if id backupd >/dev/null 2>&1; then chown backupd:backupd "$@"; fi; }
+
 [ "$#" -ge 1 ] || die "Usage : $0 <ip> [--renouveler]"
 IP="$1"
 RENEW="${2:-}"
@@ -50,6 +53,8 @@ else
   echo "✅ Certificat créé pour $IP ($DAYS jours)"
 fi
 
+# Clé privée lue par le service (compte backupd).
+au_service -R "$TLS_DIR"
 install -m 644 "$CRT" "$PUBLISH_DIR/backupd.crt"
 
 openssl x509 -in "$CRT" -noout -enddate

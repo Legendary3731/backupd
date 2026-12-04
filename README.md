@@ -6,7 +6,7 @@ BackupD est un service daemon léger écrit en Python utilisant FastAPI pour gé
 
 - **API REST sécurisée** : Authentification basée sur des clés HMAC avec protection contre les attaques par rejeu (nonces) et timestamps.
 - **Gestion des backups** : Création, liste et suppression automatique des anciens backups selon des quotas configurables.
-- **Support Proxmox** : Intégration native avec les commandes `pvesm` et `qm` pour gérer les storages et les VMs/LXCs.
+- **Support Proxmox** : tout passe par l'API de Proxmox (sauvegarde, restauration, suppression), avec un token limité au pool des VM gérées et au stockage de sauvegarde. Le service tourne sous un compte sans privilège, jamais en root.
 - **Logging structuré** : Logs détaillés pour le débogage et la surveillance.
 - **Service système** : Installation en tant que service systemd pour un démarrage automatique.
 - **Configuration flexible** : Paramètres par défaut et overrides par VM.
@@ -15,7 +15,7 @@ BackupD est un service daemon léger écrit en Python utilisant FastAPI pour gé
 
 - Proxmox VE installé et configuré.
 - Python 3.8+ avec pip.
-- Accès root pour l'installation du service.
+- Accès root pour l'installation du service (pas pour son fonctionnement : voir « Compte limité »).
 
 ## Installation
 
@@ -63,7 +63,7 @@ BackupD est un service daemon léger écrit en Python utilisant FastAPI pour gé
    ```
    /opt/backupd/bin/tls-cert.sh <ip>
    ```
-   Le script crée une clé ECDSA P-256 et un certificat auto-signé de 5 ans dans `/opt/backupd/tls/` (clé lisible par root seul). Il publie le certificat dans `/srv/scripts/backupd.crt`. Relancé, il garde le certificat en place s'il couvre déjà l'adresse ; `--renouveler` en force un nouveau.
+   Le script crée une clé ECDSA P-256 et un certificat auto-signé de 5 ans dans `/opt/backupd/tls/` (clé lisible par le seul compte du service, `backupd`). Il publie le certificat dans `/srv/scripts/backupd.crt`. Relancé, il garde le certificat en place s'il couvre déjà l'adresse ; `--renouveler` en force un nouveau.
 
 7. **Démarrer le service :**
    ```
@@ -145,7 +145,7 @@ Pour un client qui gère plusieurs VM (le portail Provern). Elle utilise une cl�
 - Une VM hors des plages de la clé : `403 vmid not allowed`.
 - Pas de cooldown sur ces routes, puisque le client limite lui-même ses utilisateurs. Les quotas et la règle « un job à la fois » s'appliquent.
 - `allowed_networks` ne se règle pas par l'API : c'est un réglage de sécurité, posé sur le nœud.
-- Une restauration remet la VM dans son pool Proxmox : `pct destroy` l'en retire, et un client limité au pool (le portail) la perdrait. Si le pool ne peut pas être lu, la restauration échoue avant toute destruction.
+- Une restauration se fait par-dessus la VM (`force`), qui garde son pool ; une VM qui n'existe plus revient dans `BACKUPD_POOL`, seul endroit où le token peut la créer. Si la VM ne peut pas être lue, la restauration échoue avant tout arrêt.
 
 Gestion des clés sur le nœud (le secret n'est jamais affiché, il est écrit dans un fichier en `600`) :
 
@@ -198,6 +198,25 @@ Refus (`403`, champ `detail`) : `missing key`, `invalid key`, `network restricte
 | `BACKUPD_NONCE_DIR` | `/var/lib/backupd/nonces` |
 | `BACKUPD_LOG_DIR` | `/var/log/backupd` |
 | `BACKUPD_TRUSTED_PROXIES` | vide |
+| `BACKUPD_POOL` | vide (pool donné à une VM restaurée qui n'existe plus) |
+| `BACKUPD_PVE_URL` | `https://127.0.0.1:8006` |
+| `BACKUPD_PVE_CA` | AC du système (sur un nœud : copie de `/etc/pve/pve-root-ca.pem`) |
+| `BACKUPD_PVE_TOKEN_ID` | aucun, ex. `backupd@pve!worker` |
+| `BACKUPD_PVE_TOKEN_FILE` | aucun : fichier qui contient le secret du token |
+| `BACKUPD_PVE_NODE` | nom de la machine |
+
+### Compte limité
+
+BackupD tourne sous le compte système `backupd` et ne lance aucune commande Proxmox : `vzdump`, `pct` et `qm` exigent root, l'API non. Il appelle l'API avec un token dont Proxmox fait respecter le périmètre, même si le service était compromis :
+
+| Chemin | Droits |
+|---|---|
+| `/pool/<pool>` | `VM.Audit`, `VM.Backup`, `VM.Allocate`, `VM.PowerMgmt`, `VM.Config.CPU`, `VM.Config.Memory`, `VM.Config.Disk`, `VM.Config.Network`, `VM.Config.Options` (restaurer, c'est recréer la configuration) |
+| `/storage/<stockage de sauvegarde>` | `PVEDatastoreAdmin` : écrire et supprimer les sauvegardes, y compris celles d'une VM déjà supprimée (purge) |
+| `/storage/<stockage des disques>` | `PVEDatastoreUser` : disques recréés à la restauration |
+| `/sdn/zones/localnetwork/<pont>[/<vlan>]` | `PVESDNUser` : cartes réseau recréées à la restauration |
+
+`python3 /opt/backupd/pve.py`, lancé sous le compte du service avec ses variables, liste les VM que le token voit : celles du pool seulement. Les scripts `bin/*.sh` (root) rendent au compte `backupd` les fichiers qu'ils écrivent. Limite : seuls les CT sont couverts par ces droits ; restaurer une VM QEMU demanderait aussi `VM.Config.HWType` et `VM.Config.CDROM`.
 
 ### Tests
 
@@ -233,6 +252,7 @@ tail -f /var/log/backupd/keys.log
 
 - **main.py** : API FastAPI principale.
 - **worker.py** : Traitement asynchrone des jobs de backup.
+- **pve.py** : Client de l'API Proxmox (token, tâches suivies jusqu'à leur fin).
 - **security.py** : Fonctions d'authentification et sécurité.
 - **state.py** : Gestion de l'état persistant des backups.
 - **logger.py** : Configuration du logging.

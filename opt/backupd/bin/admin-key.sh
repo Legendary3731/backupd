@@ -20,6 +20,9 @@ LOG_FILE="${BACKUPD_LOG_DIR:-/var/log/backupd}/keys.log"
 
 die() { echo "❌ $1" >&2; exit 1; }
 
+# Fichiers lus par le service, qui tourne sous le compte « backupd » (s'il existe).
+au_service() { if id backupd >/dev/null 2>&1; then chown backupd:backupd "$@"; fi; }
+
 action="${1:-}"
 case "$action" in
   creer)
@@ -112,5 +115,6 @@ print(f"✅ admin:{name} créée ; secret écrit dans {out} (600), non affiché"
 PY
 
 if [ "$action" != "lister" ]; then
+  au_service "$ADMIN_KEYS_FILE"
   echo "$(date '+%Y-%m-%d %H:%M:%S') | key=admin:$nom action=$action" >> "$LOG_FILE"
 fi
