@@ -1,6 +1,7 @@
 import time
 
 import main
+import worker
 import security
 from conftest import KEYS, signed_headers, write_config
 
@@ -12,7 +13,7 @@ def get(client, url, **kw):
 def test_requete_signee_acceptee(client):
     r = get(client, "/backups/status")
     assert r.status_code == 200
-    assert r.json() == {"job": None, "backups": []}
+    assert r.json() == {"job": None, "last": None, "backups": []}
 
 
 def test_cle_jamais_transmise():
@@ -145,7 +146,7 @@ def test_x_forwarded_for_cru_depuis_un_relais(client):
 def test_creation_mise_en_file_puis_cooldown(client):
     r = client.post("/backups", headers=signed_headers("POST", "/backups"))
     assert r.status_code == 200
-    assert main.job_queue.get_nowait() == {"vmid": 2001, "action": "create"}
+    assert worker.job_queue.get_nowait() == {"vmid": 2001, "action": "create"}
 
     r = client.post("/backups", headers=signed_headers("POST", "/backups"))
     assert r.status_code == 429
@@ -156,7 +157,7 @@ def test_suppression_de_sa_sauvegarde(client):
     url = "/backups/vzdump-lxc-2001-2026_12_04-08_00_00.tar.zst"
     r = client.delete(url, headers=signed_headers("DELETE", url))
     assert r.status_code == 200
-    job = main.job_queue.get_nowait()
+    job = worker.job_queue.get_nowait()
     assert job["action"] == "delete"
     assert job["backup_id"] == "vzdump-lxc-2001-2026_12_04-08_00_00.tar.zst"
 
@@ -170,7 +171,7 @@ def test_restauration_mise_en_file(client):
     url = "/backups/vzdump-lxc-2001-2026_12_04-08_00_00.tar.zst/restore"
     r = client.post(url, headers=signed_headers("POST", url))
     assert r.status_code == 200
-    assert main.job_queue.get_nowait()["action"] == "restore"
+    assert worker.job_queue.get_nowait()["action"] == "restore"
 
 
 def test_liste_limitee_a_la_vm(client, dump_dir):

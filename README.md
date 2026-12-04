@@ -114,17 +114,44 @@ Contient les clés HMAC de chaque VM, indexées par VMID (l'identifiant de clé)
 
 ### API Endpoints
 
-Toutes les requêtes portent les en-têtes d'authentification décrits plus bas. Aucune n'a de corps.
+Toutes les requêtes portent les en-têtes d'authentification décrits plus bas. Seule la modification de la politique a un corps.
 
 | Méthode et chemin | Action |
 |---|---|
 | `GET /backups` | Lister les backups de la VM et son quota |
-| `GET /backups/status` | Voir le job en cours |
+| `GET /backups/status` | Job en cours (`job`) et résultat du dernier (`last` : `done`, `error` ou `interrupted`, avec le message) |
 | `POST /backups` | Créer une backup (mise en file) |
 | `POST /backups/{fichier}/restore` | Restaurer une backup (mise en file) |
 | `DELETE /backups/{fichier}` | Supprimer une backup (mise en file) |
 
-Les actions qui modifient (`POST`, `DELETE`) sont soumises au `cooldown` de la VM (`429` sinon).
+Les actions qui modifient (`POST`, `DELETE`) sont soumises au `cooldown` de la VM (`429` sinon). Une VM n'a qu'un job à la fois, en file ou en cours (`409 job_in_progress` sinon). Un job interrompu par un arrêt du service est noté `interrupted` au redémarrage et ne bloque pas la VM.
+
+### API d'administration
+
+Pour un client qui gère plusieurs VM (le portail Provern). Elle utilise une clé `admin:<nom>`, rangée dans `config/admin_keys.json` et limitée à des réseaux sources et à des plages de VMID. La signature est la même que celle des VM, avec `X-Key-Id: admin:<nom>`. Une clé de VM est refusée sur ces routes, et une clé d'administration sur celles des VM.
+
+| Méthode et chemin | Action |
+|---|---|
+| `GET /admin/whoami` | Nom de la clé et plages de VMID permises |
+| `GET /admin/vms/{vmid}/backups` | Comme `GET /backups` pour cette VM |
+| `GET /admin/vms/{vmid}/backups/status` | Comme `GET /backups/status` |
+| `POST /admin/vms/{vmid}/backups` | Créer une backup |
+| `POST /admin/vms/{vmid}/backups/{fichier}/restore` | Restaurer |
+| `DELETE /admin/vms/{vmid}/backups/{fichier}` | Supprimer |
+| `GET /admin/vms/{vmid}/policy` | Réglages effectifs et réglages propres de la VM |
+| `PUT /admin/vms/{vmid}/policy` | Corps JSON : `max_backups`, `total_backups_size`, `cooldown`. Un entier ≥ 0 fixe le réglage propre à la VM, `null` le retire |
+
+- Une VM hors des plages de la clé : `403 vmid not allowed`.
+- Pas de cooldown sur ces routes, puisque le client limite lui-même ses utilisateurs. Les quotas et la règle « un job à la fois » s'appliquent.
+- `allowed_networks` ne se règle pas par l'API : c'est un réglage de sécurité, posé sur le nœud.
+
+Gestion des clés sur le nœud (le secret n'est jamais affiché, il est écrit dans un fichier en `600`) :
+
+```
+/opt/backupd/bin/admin-key.sh creer provern 172.1.20.125/32 200-201,2000-2999 /root/backupd-admin-provern.key
+/opt/backupd/bin/admin-key.sh lister
+/opt/backupd/bin/admin-key.sh revoquer provern
+```
 
 ### Authentification
 

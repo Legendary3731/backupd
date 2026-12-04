@@ -5,13 +5,53 @@ import time
 import os
 import re
 
-from state import load, save
+from state import STATE_DIR, load, save
 from logger import get_logger
 
 job_queue = queue.Queue()
 VM_LOCKS = {}
 
+# VM qui ont un job en file ou en cours : une seule à la fois par VM.
+BUSY = set()
+BUSY_LOCK = threading.Lock()
+
 log = get_logger("worker")
+
+
+def enqueue(job) -> bool:
+    """Met le job en file ; False si la VM en a déjà un en file ou en cours."""
+    vmid = job["vmid"]
+    with BUSY_LOCK:
+        if vmid in BUSY or load(vmid).get("jobs", {}).get("current"):
+            return False
+        BUSY.add(vmid)
+    job_queue.put(job)
+    return True
+
+
+def recover_interrupted():
+    """Au démarrage : un job « en cours » dans l'état a été interrompu (arrêt du
+    service). Il est noté en échec pour ne pas bloquer la VM indéfiniment."""
+    if not os.path.isdir(STATE_DIR):
+        return
+    for entry in os.scandir(STATE_DIR):
+        if not entry.name.endswith(".json") or not entry.name[:-5].isdigit():
+            continue
+        vmid = int(entry.name[:-5])
+        s = load(vmid)
+        current = s.get("jobs", {}).pop("current", None)
+        if not current:
+            continue
+        s["jobs"]["last"] = {
+            "action": current.get("action"),
+            "file": current.get("file"),
+            "status": "interrupted",
+            "error": "service arrêté pendant le job",
+            "started": current.get("started"),
+            "finished": time.time(),
+        }
+        save(vmid, s)
+        log.warning(f"vmid={vmid} action={current.get('action')} status=interrupted")
 
 # Stockage Proxmox des sauvegardes et son dossier de dumps (réglables par le service systemd).
 STORAGE = os.environ.get("BACKUPD_STORAGE", "local")
@@ -55,131 +95,179 @@ def get_storage_from_config(cfg: dict, is_lxc: bool) -> str | None:
 def run_worker():
     while True:
         job = job_queue.get()
-        vmid = job["vmid"]
-        action = job["action"]
+        try:
+            process_job(job)
+        finally:
+            job_queue.task_done()
 
-        VM_LOCKS.setdefault(vmid, threading.Lock())
 
-        with VM_LOCKS[vmid]:
-            state = load(vmid)
-            state.setdefault("jobs", {})["current"] = {
-                "action": action,
-                "started": time.time(),
-                "file": None,
-                "current_size": 0,
-            }
-            save(vmid, state)
+def process_job(job):
+    """Exécute un job ; son résultat est gardé dans l'état (`jobs.last`)."""
+    vmid = job["vmid"]
+    action = job["action"]
 
-            t_start = time.time()
-            log.info(f"vmid={vmid} action={action} status=start")
+    VM_LOCKS.setdefault(vmid, threading.Lock())
 
-            try:
-                # ---------------- CREATE ----------------
-                if action == "create":
-                    proc = subprocess.Popen(
-                        [
-                            "vzdump", str(vmid),
-                            "--mode", "snapshot",
-                            "--compress", "zstd",
-                            "--storage", STORAGE,
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                    )
+    with VM_LOCKS[vmid]:
+        state = load(vmid)
+        state.setdefault("jobs", {})["current"] = {
+            "action": action,
+            "started": time.time(),
+            "file": None,
+            "current_size": 0,
+        }
+        save(vmid, state)
 
-                    dump_path = None
+        t_start = time.time()
+        log.info(f"vmid={vmid} action={action} status=start")
 
-                    for line in proc.stdout:
-                        if dump_path is None:
-                            m = ARCHIVE_RE.search(line)
-                            if m:
-                                dump_path = m.group(1)
-                                log.info(f"vmid={vmid} action=create file={dump_path} status=writing")
-                                s = load(vmid)
-                                s["jobs"]["current"]["file"] = dump_path
-                                save(vmid, s)
+        # Résultat gardé dans l'état : un échec doit être visible par l'API.
+        result = {
+            "action": action,
+            "file": job.get("backup_id"),
+            "status": "error",
+            "error": None,
+            "started": t_start,
+        }
 
-                        if dump_path and os.path.exists(dump_path):
+        try:
+            # ---------------- CREATE ----------------
+            if action == "create":
+                proc = subprocess.Popen(
+                    [
+                        "vzdump", str(vmid),
+                        "--mode", "snapshot",
+                        "--compress", "zstd",
+                        "--storage", STORAGE,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+
+                dump_path = None
+
+                for line in proc.stdout:
+                    if dump_path is None:
+                        m = ARCHIVE_RE.search(line)
+                        if m:
+                            dump_path = m.group(1)
+                            log.info(f"vmid={vmid} action=create file={dump_path} status=writing")
                             s = load(vmid)
-                            s["jobs"]["current"]["current_size"] = os.path.getsize(dump_path)
+                            s["jobs"]["current"]["file"] = dump_path
                             save(vmid, s)
 
-                    rc = proc.wait()
-                    if rc != 0:
-                        raise RuntimeError(f"vzdump exited with code {rc}")
+                    if dump_path and os.path.exists(dump_path):
+                        s = load(vmid)
+                        s["jobs"]["current"]["current_size"] = os.path.getsize(dump_path)
+                        save(vmid, s)
 
-                    if not dump_path or not os.path.exists(dump_path):
-                        raise RuntimeError("dump file not found after vzdump")
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"vzdump exited with code {rc}")
 
-                    size = os.path.getsize(dump_path)
-                    fname = os.path.basename(dump_path)
+                if not dump_path or not os.path.exists(dump_path):
+                    raise RuntimeError("dump file not found after vzdump")
 
-                    s = load(vmid)
-                    s.setdefault("backups", []).append({
-                        "file": fname,
-                        "date": time.time(),
-                        "size": size,
-                    })
-                    s["last_backup"] = time.time()
-                    save(vmid, s)
+                size = os.path.getsize(dump_path)
+                fname = os.path.basename(dump_path)
+                result["file"] = fname
 
-                    elapsed = round(time.time() - t_start, 1)
-                    log.info(f"vmid={vmid} action=create status=done file={fname} size={size} elapsed={elapsed}s")
+                s = load(vmid)
+                s.setdefault("backups", []).append({
+                    "file": fname,
+                    "date": time.time(),
+                    "size": size,
+                })
+                s["last_backup"] = time.time()
+                save(vmid, s)
 
-                # ---------------- DELETE ----------------
-                elif action == "delete":
-                    bid = job["backup_id"]
-                    path = os.path.join(DUMP_DIR, bid)
+                elapsed = round(time.time() - t_start, 1)
+                log.info(f"vmid={vmid} action=create status=done file={fname} size={size} elapsed={elapsed}s")
 
-                    state = load(vmid)
-                    state["backups"] = [
-                        b for b in state.get("backups", [])
-                        if b["file"] != bid
-                    ]
+            # ---------------- DELETE ----------------
+            elif action == "delete":
+                bid = job["backup_id"]
+                path = os.path.join(DUMP_DIR, bid)
 
-                    if os.path.exists(path):
-                        os.remove(path)
-                        log.info(f"vmid={vmid} action=delete status=done file={bid}")
-                    else:
-                        log.warning(f"vmid={vmid} action=delete file={bid} reason=file_not_found")
+                state = load(vmid)
+                state["backups"] = [
+                    b for b in state.get("backups", [])
+                    if b["file"] != bid
+                ]
 
-                    save(vmid, state)
+                if os.path.exists(path):
+                    os.remove(path)
+                    log.info(f"vmid={vmid} action=delete status=done file={bid}")
+                else:
+                    log.warning(f"vmid={vmid} action=delete file={bid} reason=file_not_found")
 
-                # ---------------- RESTORE ----------------
-                elif action == "restore":
-                    bid = job["backup_id"]
+                save(vmid, state)
 
-                    is_lxc  = bid.startswith("vzdump-lxc-")
-                    is_qemu = bid.startswith("vzdump-qemu-")
-                    is_pbs  = bid.startswith("pbs:")
+            # ---------------- RESTORE ----------------
+            elif action == "restore":
+                bid = job["backup_id"]
 
-                    if not (is_lxc or is_qemu or is_pbs):
-                        raise RuntimeError(f"unknown backup type for bid={bid}")
+                is_lxc  = bid.startswith("vzdump-lxc-")
+                is_qemu = bid.startswith("vzdump-qemu-")
+                is_pbs  = bid.startswith("pbs:")
 
-                    bid_full = bid if is_pbs else f"local:backup/{bid}"
-                    vm_type = "lxc" if is_lxc else "kvm"
+                if not (is_lxc or is_qemu or is_pbs):
+                    raise RuntimeError(f"unknown backup type for bid={bid}")
 
-                    cfg = extract_backup_config(bid_full)
-                    storage = get_storage_from_config(cfg, is_lxc)
+                bid_full = bid if is_pbs else f"{STORAGE}:backup/{bid}"
+                vm_type = "lxc" if is_lxc else "kvm"
 
-                    if not storage:
-                        raise RuntimeError(
-                            f"impossible de déterminer le stockage depuis la config de {bid}"
+                cfg = extract_backup_config(bid_full)
+                storage = get_storage_from_config(cfg, is_lxc)
+
+                if not storage:
+                    raise RuntimeError(
+                        f"impossible de déterminer le stockage depuis la config de {bid}"
+                    )
+
+                log.info(f"vmid={vmid} action=restore type={vm_type} storage={storage} file={bid}")
+
+                if is_lxc:
+                    log.info(f"vmid={vmid} action=restore step=stop")
+                    subprocess.run(["pct", "stop", str(vmid)], check=False)
+
+                    log.info(f"vmid={vmid} action=restore step=destroy")
+                    subprocess.run(["pct", "destroy", str(vmid)], check=False)
+
+                    log.info(f"vmid={vmid} action=restore step=restore")
+                    subprocess.run(
+                        ["pct", "restore", str(vmid), bid_full,
+                         "--storage", storage,
+                         "--force",
+                         "--unique", "0"],
+                        check=True
+                    )
+
+                    log.info(f"vmid={vmid} action=restore step=start")
+                    subprocess.run(["pct", "start", str(vmid)], check=True)
+
+                else:
+                    log.info(f"vmid={vmid} action=restore step=stop")
+                    subprocess.run(["qm", "stop", str(vmid)], check=False)
+
+                    log.info(f"vmid={vmid} action=restore step=destroy")
+                    subprocess.run(["qm", "destroy", str(vmid)], check=False)
+
+                    if is_pbs:
+                        log.info(f"vmid={vmid} action=restore step=live_restore (PBS)")
+                        subprocess.run(
+                            ["qmrestore", bid, str(vmid),
+                             "--storage", storage,
+                             "--force",
+                             "--unique", "0",
+                             "--live-restore"],
+                            check=True
                         )
-
-                    log.info(f"vmid={vmid} action=restore type={vm_type} storage={storage} file={bid}")
-
-                    if is_lxc:
-                        log.info(f"vmid={vmid} action=restore step=stop")
-                        subprocess.run(["pct", "stop", str(vmid)], check=False)
-
-                        log.info(f"vmid={vmid} action=restore step=destroy")
-                        subprocess.run(["pct", "destroy", str(vmid)], check=False)
-
+                    else:
                         log.info(f"vmid={vmid} action=restore step=restore")
                         subprocess.run(
-                            ["pct", "restore", str(vmid), bid_full,
+                            ["qmrestore", bid_full, str(vmid),
                              "--storage", storage,
                              "--force",
                              "--unique", "0"],
@@ -187,52 +275,29 @@ def run_worker():
                         )
 
                         log.info(f"vmid={vmid} action=restore step=start")
-                        subprocess.run(["pct", "start", str(vmid)], check=True)
+                        subprocess.run(["qm", "start", str(vmid)], check=True)
 
-                    else:
-                        log.info(f"vmid={vmid} action=restore step=stop")
-                        subprocess.run(["qm", "stop", str(vmid)], check=False)
-
-                        log.info(f"vmid={vmid} action=restore step=destroy")
-                        subprocess.run(["qm", "destroy", str(vmid)], check=False)
-
-                        if is_pbs:
-                            log.info(f"vmid={vmid} action=restore step=live_restore (PBS)")
-                            subprocess.run(
-                                ["qmrestore", bid, str(vmid),
-                                 "--storage", storage,
-                                 "--force",
-                                 "--unique", "0",
-                                 "--live-restore"],
-                                check=True
-                            )
-                        else:
-                            log.info(f"vmid={vmid} action=restore step=restore")
-                            subprocess.run(
-                                ["qmrestore", bid_full, str(vmid),
-                                 "--storage", storage,
-                                 "--force",
-                                 "--unique", "0"],
-                                check=True
-                            )
-
-                            log.info(f"vmid={vmid} action=restore step=start")
-                            subprocess.run(["qm", "start", str(vmid)], check=True)
-
-                    elapsed = round(time.time() - t_start, 1)
-                    log.info(f"vmid={vmid} action=restore status=done file={bid} elapsed={elapsed}s")
-
-            except Exception as e:
                 elapsed = round(time.time() - t_start, 1)
-                log.error(f"vmid={vmid} action={action} status=error elapsed={elapsed}s error={e}", exc_info=True)
+                log.info(f"vmid={vmid} action=restore status=done file={bid} elapsed={elapsed}s")
 
-            finally:
-                s = load(vmid)
-                s.get("jobs", {}).pop("current", None)
-                save(vmid, s)
+            result["status"] = "done"
 
-        job_queue.task_done()
+        except Exception as e:
+            elapsed = round(time.time() - t_start, 1)
+            result["error"] = str(e)[:500]
+            log.error(f"vmid={vmid} action={action} status=error elapsed={elapsed}s error={e}", exc_info=True)
+
+        finally:
+            result["finished"] = time.time()
+            s = load(vmid)
+            jobs = s.setdefault("jobs", {})
+            jobs.pop("current", None)
+            jobs["last"] = result
+            save(vmid, s)
+            with BUSY_LOCK:
+                BUSY.discard(vmid)
 
 
 def start_worker():
+    recover_interrupted()
     threading.Thread(target=run_worker, daemon=True).start()

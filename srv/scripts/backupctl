@@ -403,6 +403,12 @@ delete_backup() {
   case "$API_CODE" in
     200) success "Backup demandé (job en file d’attente)" ;;
     400) die "Fichier de sauvegarde invalide" ;;
+    409)
+      if ! api_print_details; then
+        die "Un job est déjà en cours pour cette VM."
+      fi
+      exit 1
+      ;;
     403)
       if ! api_print_auth_error; then
         die "Accès refusé (HTTP 403)"
@@ -439,6 +445,12 @@ restore_backup() {
       exit 0
     ;;
     400) die "Fichier de sauvegarde invalide" ;;
+    409)
+      if ! api_print_details; then
+        die "Un job est déjà en cours pour cette VM."
+      fi
+      exit 1
+      ;;
     403)
       if ! api_print_auth_error; then
         die "Accès refusé (HTTP 403)"

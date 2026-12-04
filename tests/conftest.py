@@ -27,6 +27,7 @@ os.environ["BACKUPD_DUMP_DIR"] = str(_TMP / "dump")
 sys.path.insert(0, str(APP_DIR))
 
 import main  # noqa: E402
+import worker  # noqa: E402
 import security  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -61,9 +62,10 @@ def environment():
         path.unlink()
     main.LAST_ACTION.clear()
     main.TRUSTED_PROXIES = []
+    worker.BUSY.clear()
     while True:
         try:
-            main.job_queue.get_nowait()
+            worker.job_queue.get_nowait()
         except queue.Empty:
             break
     yield
