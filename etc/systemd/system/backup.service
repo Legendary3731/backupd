@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/opt/backupd
-ExecStart=/opt/backupd/.venv/bin/uvicorn main:app --host 192.168.254.253 --port 8080
+ExecStart=/opt/backupd/.venv/bin/uvicorn main:app --host 192.168.254.253 --port 8080 --ssl-keyfile /opt/backupd/tls/backupd.key --ssl-certfile /opt/backupd/tls/backupd.crt
 Restart=always
 User=root
 

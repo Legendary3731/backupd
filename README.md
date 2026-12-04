@@ -59,6 +59,12 @@ BackupD est un service daemon léger écrit en Python utilisant FastAPI pour gé
     Dans mon cas, j'ai ajouté une IP sur le vmbr1 (réseau Proxmox local 192.168.254.0/24) pour que l'API soit accessible depuis 192.168.254.253:8080
     Votre IP:port est à configurer dans le `/etc/systemd/system/backupd.service` et dans le `/srv/script/backupd/backupctl`
 
+   **Certificat TLS** de cette adresse (l'API n'est servie qu'en HTTPS) :
+   ```
+   /opt/backupd/bin/tls-cert.sh <ip>
+   ```
+   Le script crée une clé ECDSA P-256 et un certificat auto-signé de 5 ans dans `/opt/backupd/tls/` (clé lisible par root seul). Il publie le certificat dans `/srv/scripts/backupd.crt`. Relancé, il garde le certificat en place s'il couvre déjà l'adresse ; `--renouveler` en force un nouveau.
+
 7. **Démarrer le service :**
    ```
    sudo systemctl enable backupd
@@ -174,6 +180,8 @@ pytest
 
 ### Script client
 Le script `backupctl` se trouve dans `/srv/scripts/backupd/backupctl` sur l'hôte. Il doit être rendu disponible dans la VM/CT (par exemple via un montage dans `/mnt/scripts`) et la clé d'accès et son identifiant doivent être placés dans `/etc/backupctl/credentials` (`XKEY=<clé>` et `XKEY_ID=<vmid>`, écrits par `keygen.sh`).
+
+`backupctl` ne parle qu'en HTTPS (TLS 1.2 au moins). Il n'accepte qu'un seul certificat, celui publié à côté de lui (`/mnt/scripts/backupd.crt`), et ignore les autorités du système. On peut changer l'adresse avec `BACKUPD_API` et le certificat avec `BACKUPD_CACERT`. Après un renouvellement, les CT voient le nouveau certificat aussitôt, par le montage.
 
 Exemple d'utilisation depuis la VM :
 ```
