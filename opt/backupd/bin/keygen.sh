@@ -197,6 +197,7 @@ chmod 700 /etc/backupctl
 
 cat > /etc/backupctl/credentials <<EOKEY
 XKEY=$KEY
+XKEY_ID=$VMID
 EOKEY
 
 chmod 600 /etc/backupctl/credentials
@@ -260,6 +261,7 @@ runcmd:
   - |
       cat > /etc/backupctl/credentials <<EOKEY
       XKEY=$KEY
+      XKEY_ID=$VMID
       EOKEY
 
   - chmod 600 /etc/backupctl/credentials

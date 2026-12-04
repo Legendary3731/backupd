@@ -1,7 +1,7 @@
 import json
 import os
 
-STATE_DIR = "/var/lib/backupd/state"
+STATE_DIR = os.environ.get("BACKUPD_STATE_DIR", "/var/lib/backupd/state")
 
 def _path(vmid):
     return f"{STATE_DIR}/{vmid}.json"

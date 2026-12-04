@@ -1,17 +1,39 @@
-import json
-import hmac
+"""Authentification des requêtes : clés, signature HMAC, rejeu, horodatage.
+
+Protocole (détail dans le README, section « Authentification ») : le client
+envoie l'identifiant de sa clé, jamais la clé elle-même, et signe la requête
+entière (méthode, chemin, paramètres, horodatage, nonce, empreinte du corps).
+"""
+
 import hashlib
-import time
+import hmac
+import json
 import os
 import re
+import time
 
-CONFIG_DIR = "/opt/backupd/config"
+CONFIG_DIR = os.environ.get("BACKUPD_CONFIG_DIR", "/opt/backupd/config")
 KEYS_FILE = f"{CONFIG_DIR}/keys.json"
 CONFIG_FILE = f"{CONFIG_DIR}/config.json"
-NONCE_DIR = "/var/lib/backupd/nonces"
+NONCE_DIR = os.environ.get("BACKUPD_NONCE_DIR", "/var/lib/backupd/nonces")
+
+SIGNATURE_SCHEME = "BACKUPD-HMAC-SHA256"
+
+# Écart toléré entre l'horloge du client et celle du serveur, en secondes.
+TIMESTAMP_WINDOW = 60
+# Une requête est acceptée tant que son horodatage est dans la fenêtre, soit
+# jusqu'à 2 × TIMESTAMP_WINDOW après sa première présentation : ses nonces sont
+# gardés au moins aussi longtemps.
+NONCE_TTL = 2 * TIMESTAMP_WINDOW
+
+KEY_ID_RE = re.compile(r"[0-9]{1,9}")
+TIMESTAMP_RE = re.compile(r"[0-9]{1,12}")
+NONCE_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+SIGNATURE_RE = re.compile(r"[0-9a-f]{64}")
 
 
 # ---------- LOADERS ----------
+
 
 def load_keys():
     with open(KEYS_FILE) as f:
@@ -23,17 +45,21 @@ def load_config():
         return json.load(f)
 
 
-# ---------- AUTH ----------
+# ---------- KEYS ----------
 
-def get_key_data(api_key: str):
-    keys = load_keys()
-    for vmid, data in keys.items():
-        if data["key"] == api_key:
-            return build_policy(int(vmid))
-    return None
+
+def get_secret(key_id: str):
+    """Clé secrète de `key_id` (le VMID), ou None si elle n'existe pas."""
+    if not key_id or not KEY_ID_RE.fullmatch(key_id):
+        return None
+    entry = load_keys().get(key_id)
+    if not isinstance(entry, dict) or not entry.get("key"):
+        return None
+    return entry["key"]
 
 
 # ---------- POLICY ----------
+
 
 def build_policy(vmid: int):
     cfg = load_config()
@@ -50,34 +76,47 @@ def build_policy(vmid: int):
 
 # ---------- HMAC ----------
 
-def canonical(payload):
-    parts = [
-        f"timestamp={payload['timestamp']}",
-        f"nonce={payload['nonce']}",
-    ]
 
-    if "backup_id" in payload:
-        parts.append(f"backup_id={payload['backup_id']}")
-
-    return "&".join(parts)
+def body_digest(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
 
 
-def verify_hmac(secret, payload, signature):
-    if not signature:
+def canonical_request(
+    key_id: str,
+    method: str,
+    path: str,
+    query: str,
+    timestamp: str,
+    nonce: str,
+    body: bytes,
+) -> str:
+    """Chaîne signée : une ligne par élément, dans cet ordre, sans retour final.
+
+    `query` est la chaîne de paramètres telle qu'envoyée (sans le `?`), vide
+    s'il n'y en a pas ; `body` est le corps brut, vide compris.
+    """
+    return "\n".join(
+        [
+            SIGNATURE_SCHEME,
+            key_id,
+            method.upper(),
+            path,
+            query,
+            timestamp,
+            nonce,
+            body_digest(body),
+        ]
+    )
+
+
+def sign(secret: str, canonical: str) -> str:
+    return hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+
+
+def verify_signature(secret: str, canonical: str, signature: str) -> bool:
+    if not signature or not SIGNATURE_RE.fullmatch(signature):
         return False
-
-    try:
-        msg = canonical(payload).encode()
-    except KeyError:
-        return False
-
-    calc = hmac.new(
-        secret.encode(),
-        msg,
-        hashlib.sha256
-    ).hexdigest()
-
-    return hmac.compare_digest(calc, signature)
+    return hmac.compare_digest(sign(secret, canonical), signature)
 
 
 # ---------- FILE CHECK ----------
@@ -87,7 +126,8 @@ BACKUP_RE = re.compile(
     r"^vzdump-(lxc|qemu)-\d{1,6}-\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2}\.(tar\.zst|vma\.zst)$"
 )
 
-def validate_bid(file: str, vmid: int) -> str:
+
+def validate_bid(file: str, vmid: int) -> bool:
     if not BACKUP_RE.fullmatch(file):
         return False
     if f"-{vmid}-" not in file:
@@ -97,29 +137,50 @@ def validate_bid(file: str, vmid: int) -> str:
 
 # ---------- REPLAY / TIME ----------
 
-def check_nonce(nonce):
-    if not nonce or not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", nonce):
+
+def parse_timestamp(value: str):
+    """Horodatage Unix (secondes) du client, ou None s'il est mal formé."""
+    if not value or not TIMESTAMP_RE.fullmatch(value):
+        return None
+    return int(value)
+
+
+def check_timestamp(ts) -> bool:
+    if ts is None:
+        return False
+    return abs(time.time() - ts) <= TIMESTAMP_WINDOW
+
+
+def valid_nonce(nonce: str) -> bool:
+    return bool(nonce) and NONCE_RE.fullmatch(nonce) is not None
+
+
+def _purge_nonces(directory: str, now: float):
+    for entry in os.scandir(directory):
+        try:
+            if now - entry.stat().st_mtime > NONCE_TTL:
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
+
+
+def consume_nonce(key_id: str, nonce: str) -> bool:
+    """Enregistre le nonce de `key_id` ; False s'il a déjà servi.
+
+    À n'appeler qu'une fois la signature vérifiée : un tiers ne peut pas
+    épuiser les nonces d'une clé. La création exclusive du fichier rend le
+    contrôle sûr entre requêtes simultanées.
+    """
+    if not valid_nonce(nonce):
         return False
 
-    os.makedirs(NONCE_DIR, exist_ok=True)
-    path = f"{NONCE_DIR}/{nonce}"
+    directory = os.path.join(NONCE_DIR, key_id)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    _purge_nonces(directory, time.time())
 
-    if os.path.exists(path):
+    try:
+        fd = os.open(os.path.join(directory, nonce), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
         return False
-
-    open(path, "w").close()
-
-    # Purger les nonces > 120s
-    now = time.time()
-    for f in os.scandir(NONCE_DIR):
-        if now - f.stat().st_mtime > 120:
-            os.unlink(f.path)
-
+    os.close(fd)
     return True
-
-
-def check_timestamp(ts):
-    if not ts:
-        return False
-
-    return abs(time.time() - ts) < 60

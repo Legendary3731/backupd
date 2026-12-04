@@ -2,7 +2,7 @@ import logging
 import os
 import time
 
-LOG_DIR = "/var/log/backupd"
+LOG_DIR = os.environ.get("BACKUPD_LOG_DIR", "/var/log/backupd")
 LOG_RETENTION_DAYS = 14
 
 GREY   = "\033[38;5;245m"
