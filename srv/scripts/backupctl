@@ -1,6 +1,10 @@
 #!/bin/bash
 
-API="${BACKUPD_API:-http://172.1.10.2:8080}"
+API="${BACKUPD_API:-https://172.1.10.2:8080}"
+
+# Certificat du serveur, publié à côté de ce script (tls-cert.sh) : seule
+# autorité acceptée, les autorités du système ne comptent pas.
+CACERT="${BACKUPD_CACERT:-$(dirname "$(readlink -f "$0")")/backupd.crt}"
 
 CRED_FILE="${BACKUPCTL_CREDENTIALS:-/etc/backupctl/credentials}"
 
@@ -97,6 +101,14 @@ source "$CRED_FILE"
 KEY="$XKEY"
 KEY_ID="$XKEY_ID"
 
+[ -f "$CACERT" ] || {
+  echo "❌ Certificat du serveur introuvable : $CACERT" >&2
+  exit 1
+}
+
+# HTTPS seulement, TLS 1.2 au moins, certificat épinglé.
+CURL_TLS=(--proto =https --tlsv1.2 --cacert "$CACERT")
+
 
 die() {
   echo "❌ $1" >&2
@@ -164,7 +176,7 @@ api_get() {
   local path="$1"
 
   sign_request GET "$path" ""
-  response=$(curl -s \
+  response=$(curl -sS "${CURL_TLS[@]}" \
     "${AUTH_HEADERS[@]}" \
     -w "\nHTTP_CODE:%{http_code}" \
     "$API$path"
@@ -197,7 +209,7 @@ api_request() {
   local path="$2"
 
   sign_request "$method" "$path" ""
-  response=$(curl -s \
+  response=$(curl -sS "${CURL_TLS[@]}" \
     -X "$method" \
     "${AUTH_HEADERS[@]}" \
     -w "\nHTTP_CODE:%{http_code}" \
