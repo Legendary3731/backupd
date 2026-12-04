@@ -138,12 +138,14 @@ Pour un client qui gère plusieurs VM (le portail Provern). Elle utilise une cl�
 | `POST /admin/vms/{vmid}/backups` | Créer une backup |
 | `POST /admin/vms/{vmid}/backups/{fichier}/restore` | Restaurer |
 | `DELETE /admin/vms/{vmid}/backups/{fichier}` | Supprimer |
+| `DELETE /admin/vms/{vmid}/backups` | Supprimer toutes les backups de la VM (avec leurs `.log` et `.notes`), en un job : appelé par le portail quand il supprime un CT, avant que son VMID soit redonné |
 | `GET /admin/vms/{vmid}/policy` | Réglages effectifs et réglages propres de la VM |
 | `PUT /admin/vms/{vmid}/policy` | Corps JSON : `max_backups`, `total_backups_size`, `cooldown`. Un entier ≥ 0 fixe le réglage propre à la VM, `null` le retire |
 
 - Une VM hors des plages de la clé : `403 vmid not allowed`.
 - Pas de cooldown sur ces routes, puisque le client limite lui-même ses utilisateurs. Les quotas et la règle « un job à la fois » s'appliquent.
 - `allowed_networks` ne se règle pas par l'API : c'est un réglage de sécurité, posé sur le nœud.
+- Une restauration remet la VM dans son pool Proxmox : `pct destroy` l'en retire, et un client limité au pool (le portail) la perdrait. Si le pool ne peut pas être lu, la restauration échoue avant toute destruction.
 
 Gestion des clés sur le nœud (le secret n'est jamais affiché, il est écrit dans un fichier en `600`) :
 

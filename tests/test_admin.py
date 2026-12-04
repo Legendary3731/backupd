@@ -150,6 +150,17 @@ def test_suppression_et_restauration(client):
     assert job == {"vmid": 2001, "action": "restore", "backup_id": FILE}
 
 
+def test_purge(client):
+    assert call(client, "DELETE", "/admin/vms/2001/backups").status_code == 200
+    assert worker.job_queue.get_nowait() == {"vmid": 2001, "action": "purge"}
+    # Un job à la fois, purge comprise.
+    r = call(client, "DELETE", "/admin/vms/2001/backups")
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "job_in_progress"
+    worker.BUSY.clear()
+    # Hors périmètre de la clé.
+    assert call(client, "DELETE", "/admin/vms/1500/backups").status_code == 403
+
+
 def test_fichier_dune_autre_vm(client):
     url = "/admin/vms/2001/backups/vzdump-lxc-2002-2026_12_04-08_00_00.tar.zst"
     assert call(client, "DELETE", url).status_code == 400

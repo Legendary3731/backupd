@@ -1,3 +1,5 @@
+import glob
+import json
 import queue
 import threading
 import subprocess
@@ -56,6 +58,29 @@ def recover_interrupted():
 # Stockage Proxmox des sauvegardes et son dossier de dumps (réglables par le service systemd).
 STORAGE = os.environ.get("BACKUPD_STORAGE", "local")
 DUMP_DIR = os.environ.get("BACKUPD_DUMP_DIR", "/var/lib/vz/dump")
+
+
+def vm_pool(vmid: int) -> str | None:
+    """Pool Proxmox de la VM. `pct destroy` et `qm destroy` l'en retirent : la
+    restauration l'y remet (`--pool`), sinon un client limité au pool (le portail)
+    perdrait la VM. Une lecture impossible fait échouer la restauration avant
+    toute destruction."""
+    out = subprocess.run(
+        ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    for res in json.loads(out):
+        if res.get("vmid") == vmid:
+            return res.get("pool") or None
+    return None
+
+
+def vm_dumps(vmid: int) -> list[str]:
+    """Fichiers de sauvegarde de la VM dans le dossier de dumps."""
+    return (
+        glob.glob(os.path.join(DUMP_DIR, f"vzdump-lxc-{vmid}-*.tar.zst"))
+        + glob.glob(os.path.join(DUMP_DIR, f"vzdump-qemu-{vmid}-*.vma.zst"))
+    )
 
 ARCHIVE_RE = re.compile(r"archive '([^']+)'")
 
@@ -204,6 +229,21 @@ def process_job(job):
 
                 save(vmid, state)
 
+            # ---------------- PURGE ----------------
+            # Toutes les sauvegardes de la VM (VM supprimée : son VMID pourra être
+            # redonné, ses sauvegardes ne doivent pas suivre).
+            elif action == "purge":
+                removed = len(vm_dumps(vmid))
+                # Sauvegardes, journaux (.log) et notes (.notes) de vzdump.
+                for kind in ("lxc", "qemu"):
+                    for path in glob.glob(os.path.join(DUMP_DIR, f"vzdump-{kind}-{vmid}-*")):
+                        os.remove(path)
+                state = load(vmid)
+                state["backups"] = []
+                save(vmid, state)
+                result["removed"] = removed
+                log.info(f"vmid={vmid} action=purge status=done removed={removed}")
+
             # ---------------- RESTORE ----------------
             elif action == "restore":
                 bid = job["backup_id"]
@@ -226,7 +266,10 @@ def process_job(job):
                         f"impossible de déterminer le stockage depuis la config de {bid}"
                     )
 
-                log.info(f"vmid={vmid} action=restore type={vm_type} storage={storage} file={bid}")
+                pool = vm_pool(vmid)
+                pool_args = ["--pool", pool] if pool else []
+
+                log.info(f"vmid={vmid} action=restore type={vm_type} storage={storage} pool={pool} file={bid}")
 
                 if is_lxc:
                     log.info(f"vmid={vmid} action=restore step=stop")
@@ -240,7 +283,7 @@ def process_job(job):
                         ["pct", "restore", str(vmid), bid_full,
                          "--storage", storage,
                          "--force",
-                         "--unique", "0"],
+                         "--unique", "0", *pool_args],
                         check=True
                     )
 
@@ -261,7 +304,7 @@ def process_job(job):
                              "--storage", storage,
                              "--force",
                              "--unique", "0",
-                             "--live-restore"],
+                             "--live-restore", *pool_args],
                             check=True
                         )
                     else:
@@ -270,7 +313,7 @@ def process_job(job):
                             ["qmrestore", bid_full, str(vmid),
                              "--storage", storage,
                              "--force",
-                             "--unique", "0"],
+                             "--unique", "0", *pool_args],
                             check=True
                         )
 

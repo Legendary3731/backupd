@@ -395,6 +395,14 @@ def admin_create(vmid: int, request: Request, admin: dict = Depends(auth_admin))
     return do_create(vmid, policy, _who(request, admin))
 
 
+@app.delete("/admin/vms/{vmid}/backups")
+def admin_purge(vmid: int, request: Request, admin: dict = Depends(auth_admin)):
+    """Toutes les sauvegardes de la VM, en un job : le portail l'appelle quand il
+    supprime un CT, avant que son VMID soit redonné."""
+    policy = admin_vm(vmid, request, admin)
+    return _queue(vmid, {"vmid": vmid, "action": "purge"}, _who(request, admin), policy)
+
+
 @app.delete("/admin/vms/{vmid}/backups/{file}")
 def admin_delete(vmid: int, file: str, request: Request, admin: dict = Depends(auth_admin)):
     policy = admin_vm(vmid, request, admin)
