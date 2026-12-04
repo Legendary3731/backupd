@@ -2,7 +2,7 @@
 
 API="${BACKUPD_API:-http://172.1.10.2:8080}"
 
-CRED_FILE="/etc/backupctl/credentials"
+CRED_FILE="${BACKUPCTL_CREDENTIALS:-/etc/backupctl/credentials}"
 
 
 # ==================================================
@@ -89,7 +89,13 @@ source "$CRED_FILE"
   exit 1
 }
 
+[ -n "$XKEY_ID" ] || {
+  echo "❌ Identifiant de clé absent (XKEY_ID) : régénérer la clé avec keygen.sh" >&2
+  exit 1
+}
+
 KEY="$XKEY"
+KEY_ID="$XKEY_ID"
 
 
 die() {
@@ -110,8 +116,44 @@ ts() {
   date +%s
 }
 
+# HMAC-SHA256 (RFC 2104) de $1 avec $KEY. La clé ne passe que par des
+# builtins et des tubes, jamais en argument d'une commande (visible dans ps).
 hmac() {
-  printf "%s" "$1" | openssl dgst -sha256 -hmac "$KEY" | awk '{print $2}'
+  local msg="$1" keyhex ipad="" opad="" i byte x
+  if [ "${#KEY}" -gt 64 ]; then
+    keyhex=$(printf '%s' "$KEY" | openssl dgst -sha256 -binary | od -An -v -tx1 | tr -d ' \n')
+  else
+    keyhex=$(printf '%s' "$KEY" | od -An -v -tx1 | tr -d ' \n')
+  fi
+  while [ "${#keyhex}" -lt 128 ]; do keyhex+="00"; done
+  for ((i = 0; i < 128; i += 2)); do
+    byte=$((16#${keyhex:i:2}))
+    printf -v x '\\x%02x' $((byte ^ 0x36)); ipad+="$x"
+    printf -v x '\\x%02x' $((byte ^ 0x5c)); opad+="$x"
+  done
+  {
+    printf '%b' "$opad"
+    { printf '%b' "$ipad"; printf '%s' "$msg"; } | openssl dgst -sha256 -binary
+  } | openssl dgst -sha256 | awk '{print $NF}'
+}
+
+# Empreinte SHA-256 du corps : les requêtes de backupctl n'en ont pas.
+EMPTY_BODY_SHA256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+# En-têtes d'authentification d'une requête (README, « Authentification »).
+# $1 = méthode, $2 = chemin, $3 = paramètres (sans « ? »). Remplit AUTH_HEADERS.
+sign_request() {
+  local method="$1" path="$2" query="$3" timestamp nonce canonical
+  timestamp=$(ts)
+  nonce=$(openssl rand -hex 16)
+  canonical=$(printf 'BACKUPD-HMAC-SHA256\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+    "$KEY_ID" "$method" "$path" "$query" "$timestamp" "$nonce" "$EMPTY_BODY_SHA256")
+  AUTH_HEADERS=(
+    -H "X-Key-Id: $KEY_ID"
+    -H "X-Timestamp: $timestamp"
+    -H "X-Nonce: $nonce"
+    -H "X-Signature: $(hmac "$canonical")"
+  )
 }
 
 # =========================
@@ -119,12 +161,13 @@ hmac() {
 # =========================
 
 api_get() {
-  local url="$1"
+  local path="$1"
 
+  sign_request GET "$path" ""
   response=$(curl -s \
-    -H "X-Key: $KEY" \
+    "${AUTH_HEADERS[@]}" \
     -w "\nHTTP_CODE:%{http_code}" \
-    "$url"
+    "$API$path"
   )
 
   body="${response%$'\nHTTP_CODE:'*}"
@@ -149,35 +192,14 @@ api_get() {
   esac
 }
 
-signed_payload() {
-  local ts nonce sig backup_id
-  ts=$(ts)
-  nonce=$(openssl rand -hex 8)
-
-  if [ -n "$1" ]; then
-    backup_id="$1"
-    sig=$(hmac "timestamp=$ts&nonce=$nonce&backup_id=$backup_id")
-    printf '{"timestamp":%s,"nonce":"%s","signature":"%s","backup_id":"%s"}' \
-      "$ts" "$nonce" "$sig" "$backup_id"
-  else
-    sig=$(hmac "timestamp=$ts&nonce=$nonce")
-    printf '{"timestamp":%s,"nonce":"%s","signature":"%s"}' \
-      "$ts" "$nonce" "$sig"
-  fi
-}
-
 api_request() {
   local method="$1"
   local path="$2"
-  local payload="$3"
-  shift 3
 
+  sign_request "$method" "$path" ""
   response=$(curl -s \
     -X "$method" \
-    -H "X-Key: $KEY" \
-    -H "Content-Type: application/json" \
-    ${payload:+-d "$payload"} \
-    "$@" \
+    "${AUTH_HEADERS[@]}" \
     -w "\nHTTP_CODE:%{http_code}" \
     "$API$path"
   )
@@ -293,14 +315,14 @@ END {
 }
 
 list_backups() {
-  json=$(api_get "$API/backups?timestamp=$(ts)") || exit 1
+  json=$(api_get "/backups") || exit 1
   echo "$json" | render_list
   API_BODY="$json" api_print_details
 }
 
 
 status() {
-  json=$(api_get "$API/backups/status?timestamp=$(ts)") || exit 1
+  json=$(api_get "/backups/status") || exit 1
 
   echo "$json" | grep -q '"job":null' && {
     echo "✅ Aucun job en cours"
@@ -319,7 +341,7 @@ status() {
 # SELECT / DELETE / RESTORE
 # =========================
 select_backup() {
-  json=$(api_get "$API/backups?timestamp=$(ts)") || return 1
+  json=$(api_get "/backups") || return 1
 
   list=$(echo "$json" | render_list)
   printf '%s\n' "$list" >&2
@@ -334,9 +356,7 @@ select_backup() {
 }
 
 create_backup() {
-  payload=$(signed_payload)
-
-  api_request POST "/backups" "$payload"
+  api_request POST "/backups"
 
   case "$API_CODE" in
     200) success "Backup demandé (job en file d’attente)" ;;
@@ -366,8 +386,7 @@ delete_backup() {
   file=$(select_backup) || die "Sélection invalide"
   confirm "⚠️ Supprimer définitivement \"$file\" ?"
 
-  payload=$(signed_payload "$file")
-  api_request DELETE "/backups/$file" "$payload"
+  api_request DELETE "/backups/$file"
 
   case "$API_CODE" in
     200) success "Backup demandé (job en file d’attente)" ;;
@@ -384,7 +403,7 @@ delete_backup() {
 }
 
 restore_backup() {
-  local file payload
+  local file
 
   file=$(select_backup) || die "Sélection invalide"
 
@@ -395,10 +414,7 @@ restore_backup() {
 
   confirm "Restaurer \"$file\" ?"
 
-  payload=$(signed_payload "$file")
-
-  # -L indispensable (307 sur FastAPI)
-  api_request POST "/backups/$file/restore" "$payload" -L
+  api_request POST "/backups/$file/restore"
 
   case "$API_CODE" in
     200) 

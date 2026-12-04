@@ -102,78 +102,78 @@ Définit les paramètres par défaut et les overrides par VMID :
 
 
 ### keys.json
-Contient les clés HMAC pour chaque VM. Généré par `keygen.sh`.
+Contient les clés HMAC de chaque VM, indexées par VMID (l'identifiant de clé). Généré par `keygen.sh`.
 
 ## Utilisation
 
 ### API Endpoints
 
-#### Lister les backups
-```
-GET /backups
-Headers:
-  X-Key: <clé>
-  Timestamp: <timestamp_unix>
-```
+Toutes les requêtes portent les en-têtes d'authentification décrits plus bas. Aucune n'a de corps.
 
-#### Voir les tâches en cours
-```
-GET /backups/status
-Headers:
-  X-Key: <clé>
-  Timestamp: <timestamp_unix>
-```
+| Méthode et chemin | Action |
+|---|---|
+| `GET /backups` | Lister les backups de la VM et son quota |
+| `GET /backups/status` | Voir le job en cours |
+| `POST /backups` | Créer une backup (mise en file) |
+| `POST /backups/{fichier}/restore` | Restaurer une backup (mise en file) |
+| `DELETE /backups/{fichier}` | Supprimer une backup (mise en file) |
 
-#### Créer une backup
-```
-POST /backups
-Headers:
-  X-Key: <clé>
-Content-Type: application/json
-
-{
-  "timestamp": <timestamp_unix>,
-  "nonce": "<nonce_unique>",
-  "signature": "<signature_hmac>",
-}
-```
-
-#### Restaurer une backup
-```
-POST /backups/{fichier}/restore
-Headers:
-  X-Key: <clé>
-Content-Type: application/json
-
-{
-  "timestamp": <timestamp_unix>,
-  "nonce": "<nonce_unique>",
-  "signature": "<signature_hmac>"
-}
-```
-
-#### Supprimer une backup
-```
-DELETE /backups/{fichier}
-Headers:
-  X-Key: <clé>
-Content-Type: application/json
-
-{
-  "timestamp": <timestamp_unix>,
-  "nonce": "<nonce_unique>",
-  "signature": "<signature_hmac>"
-}
-```
+Les actions qui modifient (`POST`, `DELETE`) sont soumises au `cooldown` de la VM (`429` sinon).
 
 ### Authentification
-- Utilisez la clé générée pour la VM.
-- Le timestamp doit être récent (dans les 30 secondes).
-- Le nonce doit être unique et non réutilisé.
-- La signature HMAC est calculée sur le payload JSON.
+
+Chaque VM a une clé secrète (`keys.json`), identifiée par son VMID. **La clé ne circule jamais** : le client envoie son identifiant et une signature HMAC-SHA256 de la requête entière.
+
+```
+X-Key-Id: <vmid>
+X-Timestamp: <horodatage Unix en secondes>
+X-Nonce: <16 à 64 caractères [A-Za-z0-9_-], neuf à chaque requête>
+X-Signature: <HMAC-SHA256 hexadécimal, en minuscules, de la chaîne canonique>
+```
+
+La chaîne canonique a huit lignes séparées par `\n`, sans retour à la ligne final :
+
+```
+BACKUPD-HMAC-SHA256
+<vmid>
+<MÉTHODE en majuscules>
+<chemin, ex. /backups/vzdump-lxc-2001-….tar.zst/restore>
+<paramètres tels qu'envoyés, sans « ? », ligne vide s'il n'y en a pas>
+<horodatage, identique à X-Timestamp>
+<nonce, identique à X-Nonce>
+<SHA-256 hexadécimal du corps brut (corps vide : e3b0c442…b855)>
+```
+
+Le serveur vérifie, dans cet ordre : clé connue, réseau autorisé (`allowed_networks`), horodatage à 60 s près, signature, puis nonce jamais vu pour cette clé. Un nonce n'est consommé que par une requête correctement signée. Il est gardé 120 s, assez pour couvrir toute la fenêtre d'acceptation de l'horodatage.
+
+Refus (`403`, champ `detail`) : `missing key`, `invalid key`, `network restricted`, `invalid ip`, `timestamp`, `signature`, `replay`.
+
+**Vecteur de référence** pour vérifier un client : clé `backup_0123456789abcdef`, `POST /backups` sans paramètres ni corps, VMID `2001`, horodatage `1764835200`, nonce `0123456789abcdef0123456789abcdef` donnent la signature `7efcb1d177c07167124c130dde7a150005ab68ae85e79921068e459344ba4baf` (testé dans `tests/test_vecteur.py`).
+
+**Adresse du client** : l'adresse vérifiée est celle de la connexion. `X-Forwarded-For` n'est lu que si la connexion vient d'un relais déclaré dans `BACKUPD_TRUSTED_PROXIES` (CIDR séparés par des virgules, vide par défaut). Sinon, n'importe qui pourrait forger cet en-tête.
+
+### Variables d'environnement
+
+| Variable | Défaut |
+|---|---|
+| `BACKUPD_STORAGE` | `local` |
+| `BACKUPD_DUMP_DIR` | `/var/lib/vz/dump` |
+| `BACKUPD_CONFIG_DIR` | `/opt/backupd/config` |
+| `BACKUPD_STATE_DIR` | `/var/lib/backupd/state` |
+| `BACKUPD_NONCE_DIR` | `/var/lib/backupd/nonces` |
+| `BACKUPD_LOG_DIR` | `/var/log/backupd` |
+| `BACKUPD_TRUSTED_PROXIES` | vide |
+
+### Tests
+
+```
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest
+```
 
 ### Script client
-Le script `backupctl` se trouve dans `/srv/scripts/backupd/backupctl` sur l'hôte. Il doit être rendu disponible dans la VM/CT (par exemple via un montage dans `/mnt/scripts`) et la clé d'accès doit être placée dans `/etc/backupctl/credentials`.
+Le script `backupctl` se trouve dans `/srv/scripts/backupd/backupctl` sur l'hôte. Il doit être rendu disponible dans la VM/CT (par exemple via un montage dans `/mnt/scripts`) et la clé d'accès et son identifiant doivent être placés dans `/etc/backupctl/credentials` (`XKEY=<clé>` et `XKEY_ID=<vmid>`, écrits par `keygen.sh`).
 
 Exemple d'utilisation depuis la VM :
 ```

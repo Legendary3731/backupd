@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 import time
 import os
 import threading
@@ -6,11 +6,14 @@ import ipaddress
 from glob import glob
 
 from security import (
-    get_key_data as get_key,
+    build_policy,
+    canonical_request,
     check_timestamp,
-    check_nonce,
-    verify_hmac,
+    consume_nonce,
+    get_secret,
+    parse_timestamp,
     validate_bid,
+    verify_signature,
 )
 
 from state import load, save
@@ -24,17 +27,39 @@ log = get_logger("api")
 LAST_ACTION = {}
 COOLDOWN_LOCK = threading.Lock()
 
+
+def _parse_networks(value: str):
+    networks = []
+    for item in value.split(","):
+        item = item.strip()
+        if item:
+            networks.append(ipaddress.ip_network(item, strict=False))
+    return networks
+
+
+# Relais (reverse proxy) dont l'en-tête X-Forwarded-For est cru. Vide par
+# défaut : sans relais, cet en-tête est forgeable et ne doit pas compter.
+TRUSTED_PROXIES = _parse_networks(os.environ.get("BACKUPD_TRUSTED_PROXIES", ""))
+
+
 @app.on_event("startup")
 def start_worker_event():
     start_worker()
 
 
 def get_ip(request: Request) -> str:
-    # Supporte X-Forwarded-For si derrière un reverse proxy
+    peer = request.client.host if request.client else ""
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host
+    if not forwarded or not TRUSTED_PROXIES:
+        return peer
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_ip in net for net in TRUSTED_PROXIES):
+        return peer
+    # Le relais de confiance ajoute l'adresse qu'il a vue en dernier.
+    return forwarded.split(",")[-1].strip()
 
 
 def check_cooldown(vmid: int, cooldown: int):
@@ -49,61 +74,88 @@ def check_cooldown(vmid: int, cooldown: int):
 
 
 # ============================
-# AUTH HELPERS
+# AUTH
 # ============================
 
-def auth_read(x_key: str, timestamp: int, request: Request):
-    ip = get_ip(request)
 
-    if not x_key:
-        log.warning(f"ip={ip} auth=fail reason=missing_key")
-        raise HTTPException(403, "missing key")
+def _deny(ip: str, reason: str, detail: str, vmid=None):
+    who = f" vmid={vmid}" if vmid is not None else ""
+    log.warning(f"ip={ip}{who} auth=fail reason={reason}")
+    raise HTTPException(403, detail)
 
-    key_data = get_key(x_key)
-    if not key_data:
-        log.warning(f"ip={ip} auth=fail reason=invalid_key")
-        raise HTTPException(403, "invalid key")
 
-    if not check_timestamp(timestamp):
-        log.warning(f"ip={ip} vmid={key_data['vmid']} auth=fail reason=timestamp")
-        raise HTTPException(403, "timestamp")
+def _check_network(ip: str, allowed_networks, vmid: int):
+    if not allowed_networks:
+        return
+    try:
+        client_ip = ipaddress.ip_address(ip)
+    except ValueError:
+        _deny(ip, "invalid_ip", "invalid ip", vmid)
 
-    allowed_networks = key_data.get("allowed_networks", [])
-    if allowed_networks:
+    for net in allowed_networks:
         try:
-            client_ip = ipaddress.ip_address(ip)
+            if client_ip in ipaddress.ip_network(net):
+                return
         except ValueError:
-            log.warning(f"ip={ip} vmid={key_data['vmid']} auth=fail reason=invalid_ip")
-            raise HTTPException(403, "invalid ip")
+            continue
 
-        allowed = False
-        for net in allowed_networks:
-            try:
-                if client_ip in ipaddress.ip_network(net):
-                    allowed = True
-                    break
-            except ValueError:
-                continue
-
-        if not allowed:
-            log.warning(f"ip={ip} vmid={key_data['vmid']} auth=fail reason=network_restricted")
-            raise HTTPException(403, "network restricted")
-
-    return key_data
+    _deny(ip, "network_restricted", "network restricted", vmid)
 
 
-def auth_write(x_key: str, payload: dict, request: Request):
+async def authenticate(request: Request) -> dict:
+    """Vérifie la requête signée et renvoie la politique de la clé.
+
+    Ordre : clé connue, réseau, horodatage, signature, puis seulement nonce
+    (un nonce n'est consommé que par une requête authentique).
+    """
     ip = get_ip(request)
-    key_data = auth_read(x_key, payload.get("timestamp"), request)
+    headers = request.headers
+
+    key_id = headers.get("x-key-id", "")
+    if not key_id:
+        _deny(ip, "missing_key", "missing key")
+
+    secret = get_secret(key_id)
+    if not secret:
+        _deny(ip, "invalid_key", "invalid key")
+
+    vmid = int(key_id)
+    policy = build_policy(vmid)
+
+    _check_network(ip, policy.get("allowed_networks", []), vmid)
+
+    timestamp = headers.get("x-timestamp", "")
+    if not check_timestamp(parse_timestamp(timestamp)):
+        _deny(ip, "timestamp", "timestamp", vmid)
+
+    nonce = headers.get("x-nonce", "")
+    body = await request.body()
+    canonical = canonical_request(
+        key_id,
+        request.method,
+        request.url.path,
+        request.url.query,
+        timestamp,
+        nonce,
+        body,
+    )
+    if not verify_signature(secret, canonical, headers.get("x-signature", "")):
+        _deny(ip, "invalid_signature", "signature", vmid)
+
+    if not consume_nonce(key_id, nonce):
+        _deny(ip, "replay", "replay", vmid)
+
+    return policy
+
+
+async def auth_read(request: Request) -> dict:
+    return await authenticate(request)
+
+
+async def auth_write(request: Request) -> dict:
+    key_data = await authenticate(request)
+    ip = get_ip(request)
     vmid = key_data["vmid"]
-
-    if not check_nonce(payload.get("nonce")):
-        log.warning(f"ip={ip} vmid={vmid} auth=fail reason=replay")
-        raise HTTPException(403, "replay")
-
-    if not verify_hmac(x_key, payload, payload.get("signature")):
-        log.warning(f"ip={ip} vmid={vmid} auth=fail reason=invalid_signature")
-        raise HTTPException(403, "signature")
 
     cooldown_ok, remaining = check_cooldown(vmid, key_data["cooldown"])
     if not cooldown_ok:
@@ -128,10 +180,8 @@ def auth_write(x_key: str, payload: dict, request: Request):
 @app.get("/backups")
 def list_backups(
     request: Request,
-    x_key: str = Header(None),
-    timestamp: int = 0
+    key_data: dict = Depends(auth_read),
 ):
-    key_data = auth_read(x_key, timestamp, request)
     vmid = key_data["vmid"]
     ip = get_ip(request)
 
@@ -183,10 +233,8 @@ def list_backups(
 @app.get("/backups/status")
 def status(
     request: Request,
-    x_key: str = Header(None),
-    timestamp: int = 0
+    key_data: dict = Depends(auth_read),
 ):
-    key_data = auth_read(x_key, timestamp, request)
     vmid = key_data["vmid"]
     ip = get_ip(request)
 
@@ -203,12 +251,10 @@ def status(
 # CREATE
 # ============================
 @app.post("/backups")
-async def create_backup(
+def create_backup(
     request: Request,
-    x_key: str = Header(None)
+    key_data: dict = Depends(auth_write),
 ):
-    payload = await request.json()
-    key_data = auth_write(x_key, payload, request)
     vmid = key_data["vmid"]
     ip = get_ip(request)
 
@@ -260,13 +306,11 @@ async def create_backup(
 # DELETE
 # ============================
 @app.delete("/backups/{file}")
-async def delete_backup(
+def delete_backup(
     file: str,
     request: Request,
-    x_key: str = Header(None)
+    key_data: dict = Depends(auth_write),
 ):
-    payload = await request.json()
-    key_data = auth_write(x_key, payload, request)
     vmid = key_data["vmid"]
     ip = get_ip(request)
 
@@ -282,13 +326,11 @@ async def delete_backup(
 # RESTORE
 # ============================
 @app.post("/backups/{file}/restore")
-async def restore_backup(
+def restore_backup(
     file: str,
     request: Request,
-    x_key: str = Header(None)
+    key_data: dict = Depends(auth_write),
 ):
-    payload = await request.json()
-    key_data = auth_write(x_key, payload, request)
     vmid = key_data["vmid"]
     ip = get_ip(request)
 
