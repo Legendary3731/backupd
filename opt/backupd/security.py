@@ -14,6 +14,7 @@ import time
 
 CONFIG_DIR = os.environ.get("BACKUPD_CONFIG_DIR", "/opt/backupd/config")
 KEYS_FILE = f"{CONFIG_DIR}/keys.json"
+ADMIN_KEYS_FILE = f"{CONFIG_DIR}/admin_keys.json"
 CONFIG_FILE = f"{CONFIG_DIR}/config.json"
 NONCE_DIR = os.environ.get("BACKUPD_NONCE_DIR", "/var/lib/backupd/nonces")
 
@@ -27,6 +28,8 @@ TIMESTAMP_WINDOW = 60
 NONCE_TTL = 2 * TIMESTAMP_WINDOW
 
 KEY_ID_RE = re.compile(r"[0-9]{1,9}")
+ADMIN_KEY_ID_RE = re.compile(r"admin:[a-z][a-z0-9_-]{1,31}")
+VMID_RANGE_RE = re.compile(r"([0-9]{1,9})(?:-([0-9]{1,9}))?")
 TIMESTAMP_RE = re.compile(r"[0-9]{1,12}")
 NONCE_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
 SIGNATURE_RE = re.compile(r"[0-9a-f]{64}")
@@ -56,6 +59,93 @@ def get_secret(key_id: str):
     if not isinstance(entry, dict) or not entry.get("key"):
         return None
     return entry["key"]
+
+
+def is_admin_key_id(key_id: str) -> bool:
+    return bool(key_id) and ADMIN_KEY_ID_RE.fullmatch(key_id) is not None
+
+
+def parse_vmid_ranges(items) -> list:
+    """["200-201", "2000-2999", "1000"] -> [(200, 201), (2000, 2999), (1000, 1000)].
+
+    Une entrée mal formée lève ValueError : une clé d'administration mal
+    configurée est refusée plutôt qu'élargie.
+    """
+    ranges = []
+    for item in items or []:
+        m = VMID_RANGE_RE.fullmatch(str(item).strip())
+        if not m:
+            raise ValueError(f"plage de VMID invalide : {item!r}")
+        low = int(m.group(1))
+        high = int(m.group(2) or m.group(1))
+        if low > high:
+            raise ValueError(f"plage de VMID inversée : {item!r}")
+        ranges.append((low, high))
+    return ranges
+
+
+def get_admin(key_id: str):
+    """Clé d'administration `admin:<nom>` : secret, réseaux et VMID permis.
+
+    Fichier admin_keys.json : {"provern": {"key": "...",
+    "allowed_networks": ["172.1.20.125/32"], "vmids": ["2000-2999"]}}.
+    Sans `vmids`, la clé ne donne accès à aucune VM. None si inconnue.
+    """
+    if not is_admin_key_id(key_id):
+        return None
+    try:
+        with open(ADMIN_KEYS_FILE) as f:
+            keys = json.load(f)
+    except FileNotFoundError:
+        return None
+    entry = keys.get(key_id.split(":", 1)[1])
+    if not isinstance(entry, dict) or not entry.get("key"):
+        return None
+    try:
+        vmids = parse_vmid_ranges(entry.get("vmids"))
+    except ValueError:
+        return None
+    return {
+        "name": key_id,
+        "key": entry["key"],
+        "allowed_networks": entry.get("allowed_networks", []),
+        "vmids": vmids,
+    }
+
+
+def admin_allows(admin: dict, vmid: int) -> bool:
+    return any(low <= vmid <= high for low, high in admin["vmids"])
+
+
+# ---------- OVERRIDES ----------
+
+# Réglages d'une VM modifiables par l'API d'administration. allowed_networks
+# n'en fait pas partie : c'est un réglage de sécurité, posé sur le nœud.
+POLICY_FIELDS = ("max_backups", "total_backups_size", "cooldown")
+
+
+def set_override(vmid: int, changes: dict) -> dict:
+    """Applique `changes` aux réglages propres de la VM (None retire le
+    réglage) et renvoie les réglages propres qui restent. Écriture atomique."""
+    cfg = load_config()
+    overrides = cfg.setdefault("overrides", {})
+    current = dict(overrides.get(str(vmid), {}))
+    for field, value in changes.items():
+        if value is None:
+            current.pop(field, None)
+        else:
+            current[field] = value
+    if current:
+        overrides[str(vmid)] = current
+    else:
+        overrides.pop(str(vmid), None)
+
+    tmp = f"{CONFIG_FILE}.tmp"
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+    return current
 
 
 # ---------- POLICY ----------
@@ -174,7 +264,8 @@ def consume_nonce(key_id: str, nonce: str) -> bool:
     if not valid_nonce(nonce):
         return False
 
-    directory = os.path.join(NONCE_DIR, key_id)
+    # « admin:x » -> « admin_x » : un nom de dossier sans « : ».
+    directory = os.path.join(NONCE_DIR, key_id.replace(":", "_"))
     os.makedirs(directory, mode=0o700, exist_ok=True)
     _purge_nonces(directory, time.time())
 

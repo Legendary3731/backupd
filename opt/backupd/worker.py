@@ -5,13 +5,53 @@ import time
 import os
 import re
 
-from state import load, save
+from state import STATE_DIR, load, save
 from logger import get_logger
 
 job_queue = queue.Queue()
 VM_LOCKS = {}
 
+# VM qui ont un job en file ou en cours : une seule à la fois par VM.
+BUSY = set()
+BUSY_LOCK = threading.Lock()
+
 log = get_logger("worker")
+
+
+def enqueue(job) -> bool:
+    """Met le job en file ; False si la VM en a déjà un en file ou en cours."""
+    vmid = job["vmid"]
+    with BUSY_LOCK:
+        if vmid in BUSY or load(vmid).get("jobs", {}).get("current"):
+            return False
+        BUSY.add(vmid)
+    job_queue.put(job)
+    return True
+
+
+def recover_interrupted():
+    """Au démarrage : un job « en cours » dans l'état a été interrompu (arrêt du
+    service). Il est noté en échec pour ne pas bloquer la VM indéfiniment."""
+    if not os.path.isdir(STATE_DIR):
+        return
+    for entry in os.scandir(STATE_DIR):
+        if not entry.name.endswith(".json") or not entry.name[:-5].isdigit():
+            continue
+        vmid = int(entry.name[:-5])
+        s = load(vmid)
+        current = s.get("jobs", {}).pop("current", None)
+        if not current:
+            continue
+        s["jobs"]["last"] = {
+            "action": current.get("action"),
+            "file": current.get("file"),
+            "status": "interrupted",
+            "error": "service arrêté pendant le job",
+            "started": current.get("started"),
+            "finished": time.time(),
+        }
+        save(vmid, s)
+        log.warning(f"vmid={vmid} action={current.get('action')} status=interrupted")
 
 # Stockage Proxmox des sauvegardes et son dossier de dumps (réglables par le service systemd).
 STORAGE = os.environ.get("BACKUPD_STORAGE", "local")
@@ -254,7 +294,10 @@ def process_job(job):
             jobs.pop("current", None)
             jobs["last"] = result
             save(vmid, s)
+            with BUSY_LOCK:
+                BUSY.discard(vmid)
 
 
 def start_worker():
+    recover_interrupted()
     threading.Thread(target=run_worker, daemon=True).start()
