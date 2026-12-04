@@ -24,6 +24,7 @@ os.environ["BACKUPD_STATE_DIR"] = str(_TMP / "state")
 os.environ["BACKUPD_NONCE_DIR"] = str(_TMP / "nonces")
 os.environ["BACKUPD_LOG_DIR"] = str(_TMP / "log")
 os.environ["BACKUPD_DUMP_DIR"] = str(_TMP / "dump")
+os.environ["BACKUPD_SCHEDULER"] = "0"
 sys.path.insert(0, str(APP_DIR))
 
 import main  # noqa: E402

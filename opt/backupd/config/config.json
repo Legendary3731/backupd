@@ -3,7 +3,10 @@
     "max_backups": 3,
     "total_backups_size": 0,
     "cooldown": 60,
-    "allowed_networks": ["192.168.254.0/24"]
+    "allowed_networks": [],
+    "schedule": "none",
+    "schedule_at": "02:00",
+    "schedule_weekday": 6
   },
 
   "overrides": {}
