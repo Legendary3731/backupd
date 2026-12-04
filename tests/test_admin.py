@@ -168,11 +168,9 @@ def test_fichier_dune_autre_vm(client):
 
 def test_politique_lecture_et_ecriture(client):
     r = call(client, "GET", "/admin/vms/2001/policy")
-    assert r.json() == {
-        "vmid": 2001,
-        "effective": {"max_backups": 3, "total_backups_size": 0, "cooldown": 60},
-        "override": {},
-    }
+    body = r.json()
+    assert body["effective"] == {"max_backups": 3, "total_backups_size": 0, "cooldown": 60, "schedule": "none"}
+    assert body["override"] == {} and body["schedule"]["next"] is None
 
     body = json.dumps({"max_backups": 5, "total_backups_size": 2048}).encode()
     r = call(client, "PUT", "/admin/vms/2001/policy", body=body)
@@ -199,6 +197,8 @@ def test_politique_lecture_et_ecriture(client):
         {"max_backups": "3"},
         {"max_backups": True},
         {"cooldown": 1.5},
+        {"schedule": "hourly"},
+        {"schedule": 1},
         {},
         [],
     ],
@@ -223,3 +223,24 @@ def test_job_interrompu_libere_au_demarrage():
     jobs = state.load(2001)["jobs"]
     assert "current" not in jobs
     assert jobs["last"]["status"] == "interrupted"
+
+
+def test_politique_rythme_par_vm(client):
+    write_config()
+    cfg = security.load_config()
+    cfg["defaults"]["schedule"] = "daily"
+    Path(security.CONFIG_FILE).write_text(json.dumps(cfg))
+
+    r = call(client, "GET", "/admin/vms/2001/policy")
+    assert r.json()["effective"]["schedule"] == "daily" and r.json()["schedule"]["next"]
+    assert r.json()["schedule"]["default"] == "daily"
+
+    body = json.dumps({"schedule": "none"}).encode()
+    r = call(client, "PUT", "/admin/vms/2001/policy", body=body)
+    assert r.json()["override"] == {"schedule": "none"}
+    assert r.json()["schedule"]["next"] is None
+    assert r.json()["schedule"]["default"] == "daily"
+
+    body = json.dumps({"schedule": None}).encode()
+    r = call(client, "PUT", "/admin/vms/2001/policy", body=body)
+    assert r.json()["effective"]["schedule"] == "daily"

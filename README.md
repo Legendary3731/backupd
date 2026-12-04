@@ -101,6 +101,8 @@ Définit les paramètres par défaut et les overrides par VMID :
 - `total_backups_size` : Taille totale maximale des backups en MB (0 = illimité). La création est refusée si la limite serait dépassée.
 - `cooldown` : Délai minimum en secondes entre deux backups pour la même VM.
 - `allowed_networks` : Liste des CIDR autorisés pour accéder à l'API depuis cette VM. Si vide ou absent, aucune restriction réseau n'est appliquée. (simple IP (192.168.254.100) ou CIDR complet (192.168.254.0/24))
+- `schedule` : rythme des sauvegardes planifiées, `none` (défaut), `daily` ou `weekly`. Réglable par VM dans `overrides` (ou par l'API d'administration).
+- `schedule_at` : heure des créneaux, heure locale du nœud (défaut `02:00`). `schedule_weekday` : jour du rythme hebdomadaire, 0 = lundi … 6 = dimanche (défaut 6). Ces deux réglages ne valent que dans `defaults`.
 - `overrides` : Permet de modifier les valeurs par défaut de certaines VM
     `id`: {
         `valeur`: nouvelle_valeur
@@ -140,7 +142,7 @@ Pour un client qui gère plusieurs VM (le portail Provern). Elle utilise une cl�
 | `DELETE /admin/vms/{vmid}/backups/{fichier}` | Supprimer |
 | `DELETE /admin/vms/{vmid}/backups` | Supprimer toutes les backups de la VM (avec leurs `.log` et `.notes`), en un job : appelé par le portail quand il supprime un CT, avant que son VMID soit redonné |
 | `GET /admin/vms/{vmid}/policy` | Réglages effectifs et réglages propres de la VM |
-| `PUT /admin/vms/{vmid}/policy` | Corps JSON : `max_backups`, `total_backups_size`, `cooldown`. Un entier ≥ 0 fixe le réglage propre à la VM, `null` le retire |
+| `PUT /admin/vms/{vmid}/policy` | Corps JSON : `max_backups`, `total_backups_size`, `cooldown` (entier ≥ 0), `schedule` (`none`, `daily`, `weekly`). Une valeur fixe le réglage propre à la VM, `null` le retire |
 
 - Une VM hors des plages de la clé : `403 vmid not allowed`.
 - Pas de cooldown sur ces routes, puisque le client limite lui-même ses utilisateurs. Les quotas et la règle « un job à la fois » s'appliquent.
@@ -187,6 +189,16 @@ Refus (`403`, champ `detail`) : `missing key`, `invalid key`, `network restricte
 
 **Adresse du client** : l'adresse vérifiée est celle de la connexion. `X-Forwarded-For` n'est lu que si la connexion vient d'un relais déclaré dans `BACKUPD_TRUSTED_PROXIES` (CIDR séparés par des virgules, vide par défaut). Sinon, n'importe qui pourrait forger cet en-tête.
 
+### Sauvegardes planifiées
+
+Un planificateur tourne dans le service : toutes les minutes, il passe sur les VM que voit le token Proxmox (celles du pool, hors modèles) et met en file une sauvegarde pour chaque créneau échu et pas encore traité. La planification tourne sur le nœud, même si le client (le portail) est arrêté.
+
+- Un créneau manqué (service ou nœud arrêté) est rattrapé une fois, au redémarrage. Une VM vue pour la première fois ne rattrape rien : son premier créneau est le suivant.
+- Une VM qui a déjà un job : nouvel essai au passage suivant. Un créneau pris est consommé même si la sauvegarde échoue (pas de relance en boucle ; l'échec est dans `last`).
+- **Rotation** : après une sauvegarde planifiée, les plus anciennes sont supprimées tant que le quota de la VM (`max_backups`, `total_backups_size`) est dépassé ; la nouvelle est toujours gardée. Une sauvegarde manuelle, elle, reste refusée au-delà du quota.
+- `GET /admin/vms/{vmid}/policy` rend le rythme effectif, la politique générale (`schedule.default`), l'heure et le prochain créneau (`schedule.next`). `status` rend `last_scheduled`, et le dernier job porte `scheduled` et `rotated`.
+- `BACKUPD_SCHEDULER=0` désactive le planificateur.
+
 ### Variables d'environnement
 
 | Variable | Défaut |
@@ -204,6 +216,7 @@ Refus (`403`, champ `detail`) : `missing key`, `invalid key`, `network restricte
 | `BACKUPD_PVE_TOKEN_ID` | aucun, ex. `backupd@pve!worker` |
 | `BACKUPD_PVE_TOKEN_FILE` | aucun : fichier qui contient le secret du token |
 | `BACKUPD_PVE_NODE` | nom de la machine |
+| `BACKUPD_SCHEDULER` | `1` (`0` : planificateur désactivé) |
 
 ### Compte limité
 
@@ -252,6 +265,7 @@ tail -f /var/log/backupd/keys.log
 
 - **main.py** : API FastAPI principale.
 - **worker.py** : Traitement asynchrone des jobs de backup.
+- **scheduler.py** : Sauvegardes planifiées (créneaux, rattrapage).
 - **pve.py** : Client de l'API Proxmox (token, tâches suivies jusqu'à leur fin).
 - **security.py** : Fonctions d'authentification et sécurité.
 - **state.py** : Gestion de l'état persistant des backups.

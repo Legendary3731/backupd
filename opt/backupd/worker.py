@@ -1,3 +1,4 @@
+import glob
 import queue
 import threading
 import time
@@ -5,6 +6,7 @@ import os
 import re
 
 from pve import Pve
+from security import build_policy
 from state import STATE_DIR, load, save
 from logger import get_logger
 
@@ -73,6 +75,57 @@ def pve() -> Pve:
 ARCHIVE_RE = re.compile(r"archive '([^']+)'")
 
 
+def sync_backups(vmid: int) -> dict:
+    """Accorde la liste des sauvegardes de l'état aux fichiers du dossier de
+    dumps (une sauvegarde supprimée à la main disparaît, une autre apparaît)."""
+    state = load(vmid)
+    paths = {
+        os.path.basename(p): p
+        for p in glob.glob(os.path.join(DUMP_DIR, f"vzdump-lxc-{vmid}-*.tar.zst"))
+        + glob.glob(os.path.join(DUMP_DIR, f"vzdump-qemu-{vmid}-*.vma.zst"))
+    }
+    known = {b["file"]: b for b in state.get("backups", [])}
+    backups = [b for f, b in known.items() if f in paths]
+    for fname, path in paths.items():
+        if fname not in known:
+            backups.append({"file": fname, "date": os.path.getmtime(path), "size": os.path.getsize(path)})
+    state["backups"] = sorted(backups, key=lambda b: b["date"])
+    save(vmid, state)
+    return state
+
+
+def rotate(api, vmid: int, keep: str) -> list[str]:
+    """Après une sauvegarde planifiée : supprime les plus anciennes tant que le
+    quota de la VM (nombre, taille totale) est dépassé. La nouvelle est gardée."""
+    policy = build_policy(vmid)
+    max_backups = policy.get("max_backups", 0)
+    limit = policy.get("total_backups_size", 0) * 1024 * 1024
+    backups = sync_backups(vmid)["backups"]
+    removed = []
+    while len(backups) > 1 and backups[0]["file"] != keep:
+        over_count = max_backups > 0 and len(backups) > max_backups
+        over_size = limit > 0 and sum(b["size"] for b in backups) > limit
+        if not (over_count or over_size):
+            break
+        oldest = backups.pop(0)
+        api.delete_volume(STORAGE, f"{STORAGE}:backup/{oldest['file']}")
+        removed.append(oldest["file"])
+        log.info(f"vmid={vmid} action=rotate status=done file={oldest['file']}")
+    if removed:
+        state = load(vmid)
+        state["backups"] = [b for b in state.get("backups", []) if b["file"] not in removed]
+        save(vmid, state)
+    return removed
+
+
+def mark_scheduled(vmid: int, when: float):
+    """Note le dernier créneau planifié traité, sous le verrou de la VM."""
+    with VM_LOCKS.setdefault(vmid, threading.Lock()):
+        state = load(vmid)
+        state["last_scheduled"] = when
+        save(vmid, state)
+
+
 def parse_config(text: str) -> dict:
     """Configuration d'une sauvegarde (`vzdump/extractconfig`), section principale."""
     config = {}
@@ -121,6 +174,9 @@ def process_job(job):
             "file": None,
             "current_size": 0,
         }
+        if job.get("scheduled"):
+            # Le créneau est consommé, même en cas d'échec : pas de relance en boucle.
+            state["last_scheduled"] = job["slot"]
         save(vmid, state)
 
         t_start = time.time()
@@ -134,6 +190,8 @@ def process_job(job):
             "error": None,
             "started": t_start,
         }
+        if job.get("scheduled"):
+            result["scheduled"] = True
 
         try:
             api = pve()
@@ -167,16 +225,20 @@ def process_job(job):
                 result["file"] = fname
 
                 s = load(vmid)
-                s.setdefault("backups", []).append({
-                    "file": fname,
-                    "date": time.time(),
-                    "size": size,
-                })
+                entry = {"file": fname, "date": time.time(), "size": size}
+                if job.get("scheduled"):
+                    entry["scheduled"] = True
+                s.setdefault("backups", []).append(entry)
                 s["last_backup"] = time.time()
                 save(vmid, s)
 
                 elapsed = round(time.time() - t_start, 1)
                 log.info(f"vmid={vmid} action=create status=done file={fname} size={size} elapsed={elapsed}s")
+
+                # Planifiée : la plus ancienne laisse sa place (les sauvegardes manuelles,
+                # elles, sont refusées au-delà du quota).
+                if job.get("scheduled"):
+                    result["rotated"] = rotate(api, vmid, fname)
 
             # ---------------- DELETE ----------------
             elif action == "delete":

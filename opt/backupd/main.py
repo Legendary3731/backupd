@@ -3,7 +3,6 @@ import time
 import os
 import threading
 import ipaddress
-from glob import glob
 
 from security import (
     POLICY_FIELDS,
@@ -22,7 +21,8 @@ from security import (
 )
 
 from state import load, save
-from worker import DUMP_DIR, enqueue, start_worker
+from worker import enqueue, start_worker, sync_backups
+import scheduler
 from logger import get_logger
 
 app = FastAPI()
@@ -53,6 +53,7 @@ TRUSTED_PROXIES = _parse_networks(os.environ.get("BACKUPD_TRUSTED_PROXIES", ""))
 @app.on_event("startup")
 def start_worker_event():
     start_worker()
+    scheduler.start()
 
 
 def get_ip(request: Request) -> str:
@@ -226,31 +227,7 @@ def _refuse(status: int, error: str, message: str, log_line: str, extra: dict = 
 
 
 def do_list(vmid: int, policy: dict) -> dict:
-    state = load(vmid)
-
-    dump_files = (
-        glob(f"{DUMP_DIR}/vzdump-lxc-{vmid}-*.tar.zst") +
-        glob(f"{DUMP_DIR}/vzdump-qemu-{vmid}-*.vma.zst")
-    )
-
-    fs_files = {os.path.basename(path): path for path in dump_files}
-    state_backups = {b["file"]: b for b in state.get("backups", [])}
-    new_backups = []
-
-    for fname, b in state_backups.items():
-        if fname in fs_files:
-            new_backups.append(b)
-
-    for fname, path in fs_files.items():
-        if fname not in state_backups:
-            new_backups.append({
-                "file": fname,
-                "date": os.path.getmtime(path),
-                "size": os.path.getsize(path),
-            })
-
-    state["backups"] = sorted(new_backups, key=lambda b: b["date"])
-    save(vmid, state)
+    state = sync_backups(vmid)
 
     result = dict(state)
     result.update(_quota_detail(policy, state["backups"]))
@@ -268,6 +245,7 @@ def do_status(vmid: int) -> dict:
         "job": jobs.get("current"),
         "last": jobs.get("last"),
         "backups": state.get("backups", []),
+        "last_scheduled": state.get("last_scheduled"),
     }
 
 
@@ -417,11 +395,18 @@ def admin_restore(vmid: int, file: str, request: Request, admin: dict = Depends(
 
 def _policy_view(vmid: int) -> dict:
     policy = build_policy(vmid)
+    effective = {field: policy.get(field, 0) for field in POLICY_FIELDS}
+    effective["schedule"] = policy.get("schedule", "none")
     return {
         "vmid": vmid,
-        "effective": {field: policy.get(field, 0) for field in POLICY_FIELDS},
+        "effective": effective,
         "override": {
-            k: v for k, v in build_override(vmid).items() if k in POLICY_FIELDS
+            k: v for k, v in build_override(vmid).items() if k in POLICY_FIELDS or k == "schedule"
+        },
+        "schedule": {
+            **scheduler.describe(policy),
+            # Politique générale du nœud, pour l'afficher à côté d'un rythme propre.
+            "default": load_config().get("defaults", {}).get("schedule", "none"),
         },
     }
 
@@ -438,9 +423,10 @@ def admin_get_policy(vmid: int, request: Request, admin: dict = Depends(auth_adm
 
 @app.put("/admin/vms/{vmid}/policy")
 async def admin_set_policy(vmid: int, request: Request, admin: dict = Depends(auth_admin)):
-    """Corps : {"max_backups": 3, "total_backups_size": 0, "cooldown": null}.
-    Entier >= 0 pour fixer le réglage propre à la VM, null pour revenir au
-    réglage par défaut. Seuls ces trois champs sont acceptés."""
+    """Corps : {"max_backups": 3, "total_backups_size": 0, "cooldown": null,
+    "schedule": "weekly"}. Entier >= 0 (ou, pour `schedule`, none, daily ou
+    weekly) pour fixer le réglage propre à la VM, null pour revenir au réglage
+    par défaut. Seuls ces champs sont acceptés."""
     admin_vm(vmid, request, admin)
     try:
         changes = await request.json()
@@ -449,6 +435,10 @@ async def admin_set_policy(vmid: int, request: Request, admin: dict = Depends(au
     if not isinstance(changes, dict) or not changes:
         raise HTTPException(400, "objet JSON non vide attendu")
     for field, value in changes.items():
+        if field == "schedule":
+            if value is not None and value not in scheduler.SCHEDULES:
+                raise HTTPException(400, f"schedule : {', '.join(scheduler.SCHEDULES)} ou null attendu")
+            continue
         if field not in POLICY_FIELDS:
             raise HTTPException(400, f"champ non modifiable : {field}")
         if value is not None and (type(value) is not int or value < 0):

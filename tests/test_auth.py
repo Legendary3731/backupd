@@ -13,7 +13,7 @@ def get(client, url, **kw):
 def test_requete_signee_acceptee(client):
     r = get(client, "/backups/status")
     assert r.status_code == 200
-    assert r.json() == {"job": None, "last": None, "backups": []}
+    assert r.json() == {"job": None, "last": None, "backups": [], "last_scheduled": None}
 
 
 def test_cle_jamais_transmise():
