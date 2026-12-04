@@ -33,6 +33,10 @@ class Pve:
         self.node = node
         self._auth = f"PVEAPIToken={token_id}={secret}"
         self._ctx = ssl.create_default_context(cafile=cafile)
+        # L'AC de Proxmox (pve-root-ca.pem) n'a pas d'extension keyUsage : Python 3.13
+        # la refuse en mode strict (VERIFY_X509_STRICT, actif par défaut). La chaîne et
+        # le nom restent vérifiés contre cette seule AC.
+        self._ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
 
     @classmethod
     def from_env(cls) -> "Pve":
