@@ -6,7 +6,7 @@ import os
 import re
 
 from pve import Pve
-from security import build_policy
+from security import POLICY_FIELDS, build_policy, set_override
 from state import STATE_DIR, load, save
 from logger import get_logger
 
@@ -280,6 +280,10 @@ def process_job(job):
                 # VMID libéré : la prochaine VM qui le portera partira de zéro.
                 state.pop("last_scheduled", None)
                 save(vmid, state)
+                # Réglages posés par l'API d'administration (rythme, quotas) : ils
+                # suivaient la VM supprimée, pas la suivante. allowed_networks, réglage
+                # de sécurité posé sur le nœud, reste.
+                set_override(vmid, {f: None for f in (*POLICY_FIELDS, "schedule")})
                 result["removed"] = len(volids)
                 log.info(f"vmid={vmid} action=purge status=done removed={len(volids)}")
 
