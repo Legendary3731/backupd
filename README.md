@@ -193,7 +193,7 @@ Refus (`403`, champ `detail`) : `missing key`, `invalid key`, `network restricte
 
 Un planificateur tourne dans le service : toutes les minutes, il passe sur les VM que voit le token Proxmox (celles du pool, hors modèles) et met en file une sauvegarde pour chaque créneau échu et pas encore traité. La planification tourne sur le nœud, même si le client (le portail) est arrêté.
 
-- Un créneau manqué (service ou nœud arrêté) est rattrapé une fois, au redémarrage. Une VM vue pour la première fois ne rattrape rien : son premier créneau est le suivant.
+- Un créneau manqué (service ou nœud arrêté) est rattrapé une fois, au redémarrage. Une VM vue pour la première fois ne rattrape rien : son premier créneau est le suivant. Une VM qui disparaît, ou dont les sauvegardes sont purgées, perd son créneau : la nouvelle VM qui reprend son VMID est vue pour la première fois (sinon elle serait sauvegardée, donc verrouillée, juste après sa création).
 - Une VM qui a déjà un job : nouvel essai au passage suivant. Un créneau pris est consommé même si la sauvegarde échoue (pas de relance en boucle ; l'échec est dans `last`).
 - **Rotation** : après une sauvegarde planifiée, les plus anciennes sont supprimées tant que le quota de la VM (`max_backups`, `total_backups_size`) est dépassé ; la nouvelle est toujours gardée. Une sauvegarde manuelle, elle, reste refusée au-delà du quota.
 - `GET /admin/vms/{vmid}/policy` rend le rythme effectif, la politique générale (`schedule.default`), l'heure et le prochain créneau (`schedule.next`). `status` rend `last_scheduled`, et le dernier job porte `scheduled` et `rotated`.

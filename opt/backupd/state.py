@@ -15,6 +15,14 @@ def load(vmid):
             "last_backup": 0
         }
 
+def known_vmids():
+    """VMID qui ont un état."""
+    try:
+        names = os.listdir(STATE_DIR)
+    except FileNotFoundError:
+        return []
+    return [int(n[:-5]) for n in names if n.endswith(".json") and n[:-5].isdigit()]
+
 def save(vmid, data):
     os.makedirs(STATE_DIR, exist_ok=True)
 

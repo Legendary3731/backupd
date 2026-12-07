@@ -99,6 +99,28 @@ def test_creneau_traite_une_fois(api):
     assert scheduler.tick(NOW) == []
 
 
+def test_vmid_redonne_sans_rattrapage(api):
+    """Une VM disparue perd son créneau : la nouvelle VM qui reprend son VMID n'est
+    pas sauvegardée dès sa création (vu sur pmx2 le 2026-12-07 : CT verrouillé
+    pendant que le portail le démarrait)."""
+    set_defaults(schedule="daily")
+    state.save(2001, {"backups": [], "last_scheduled": NOW.timestamp() - 86400})
+    state.save(2050, {"backups": [], "last_scheduled": NOW.timestamp() - 86400})
+
+    scheduler.tick(NOW - datetime.timedelta(hours=2))  # 2050 absente de Proxmox
+    queued()
+    assert "last_scheduled" not in state.load(2050)
+    api.resources = lambda: [{"vmid": 2050, "type": "lxc"}]  # VMID redonné
+    assert scheduler.tick(NOW) == []
+    assert state.load(2050)["last_scheduled"] == NOW.timestamp()
+
+
+def test_purge_oublie_le_creneau(api):
+    state.save(2001, {"backups": [], "last_scheduled": NOW.timestamp()})
+    worker.process_job({"vmid": 2001, "action": "purge"})
+    assert "last_scheduled" not in state.load(2001)
+
+
 def test_reglage_propre_a_la_vm(api):
     set_defaults(schedule="daily")
     security.set_override(2002, {"schedule": "none"})
