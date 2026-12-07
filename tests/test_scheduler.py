@@ -121,6 +121,17 @@ def test_purge_oublie_le_creneau(api):
     assert "last_scheduled" not in state.load(2001)
 
 
+def test_purge_oublie_les_reglages_de_l_api(api):
+    """Un CT de TP sans sauvegarde (rythme « none ») : le VMID redonné à un autre CT
+    retrouve la politique générale ; le réglage de sécurité reste."""
+    security.set_override(2001, {"schedule": "none", "max_backups": 1, "allowed_networks": ["10.0.0.0/8"]})
+    worker.process_job({"vmid": 2001, "action": "purge"})
+    assert security.load_config()["overrides"]["2001"] == {"allowed_networks": ["10.0.0.0/8"]}
+    security.set_override(2002, {"schedule": "weekly"})
+    worker.process_job({"vmid": 2002, "action": "purge"})
+    assert "2002" not in security.load_config()["overrides"]
+
+
 def test_reglage_propre_a_la_vm(api):
     set_defaults(schedule="daily")
     security.set_override(2002, {"schedule": "none"})

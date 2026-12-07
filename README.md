@@ -140,7 +140,7 @@ Pour un client qui gère plusieurs VM (le portail Provern). Elle utilise une cl�
 | `POST /admin/vms/{vmid}/backups` | Créer une backup |
 | `POST /admin/vms/{vmid}/backups/{fichier}/restore` | Restaurer |
 | `DELETE /admin/vms/{vmid}/backups/{fichier}` | Supprimer |
-| `DELETE /admin/vms/{vmid}/backups` | Supprimer toutes les backups de la VM (avec leurs `.log` et `.notes`), en un job : appelé par le portail quand il supprime un CT, avant que son VMID soit redonné |
+| `DELETE /admin/vms/{vmid}/backups` | Supprimer toutes les backups de la VM (avec leurs `.log` et `.notes`), en un job : appelé par le portail quand il supprime un CT, avant que son VMID soit redonné. Les réglages propres posés par l'API (`max_backups`, `total_backups_size`, `cooldown`, `schedule`) et le dernier créneau planifié sont oubliés ; `allowed_networks` reste |
 | `GET /admin/vms/{vmid}/policy` | Réglages effectifs et réglages propres de la VM |
 | `PUT /admin/vms/{vmid}/policy` | Corps JSON : `max_backups`, `total_backups_size`, `cooldown` (entier ≥ 0), `schedule` (`none`, `daily`, `weekly`). Une valeur fixe le réglage propre à la VM, `null` le retire |
 
