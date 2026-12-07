@@ -126,6 +126,16 @@ def mark_scheduled(vmid: int, when: float):
         save(vmid, state)
 
 
+def forget_scheduled(vmid: int):
+    """La VM a disparu : son VMID pourra être redonné à une nouvelle VM, qui ne doit
+    pas hériter de son créneau (elle serait sauvegardée dès sa création, verrouillée
+    pendant que son créateur la démarre)."""
+    with VM_LOCKS.setdefault(vmid, threading.Lock()):
+        state = load(vmid)
+        if state.pop("last_scheduled", None) is not None:
+            save(vmid, state)
+
+
 def parse_config(text: str) -> dict:
     """Configuration d'une sauvegarde (`vzdump/extractconfig`), section principale."""
     config = {}
@@ -267,6 +277,8 @@ def process_job(job):
                     api.delete_volume(STORAGE, volid)
                 state = load(vmid)
                 state["backups"] = []
+                # VMID libéré : la prochaine VM qui le portera partira de zéro.
+                state.pop("last_scheduled", None)
                 save(vmid, state)
                 result["removed"] = len(volids)
                 log.info(f"vmid={vmid} action=purge status=done removed={len(volids)}")

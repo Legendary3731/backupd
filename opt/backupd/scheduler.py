@@ -12,7 +12,9 @@ Toutes les minutes, le planificateur passe sur les VM que voit le token Proxmox
 (celles du pool) et met en file une sauvegarde pour chaque créneau échu et pas
 encore traité. Un créneau manqué (nœud arrêté) est rattrapé une fois, au
 redémarrage. Une VM vue pour la première fois ne rattrape rien : son premier
-créneau est le prochain. Après une sauvegarde planifiée, les plus anciennes
+créneau est le prochain. Une VM qui disparaît (ou dont les sauvegardes sont purgées)
+perd son créneau : une nouvelle VM qui reprend son VMID est vue pour la première fois,
+au lieu d'être sauvegardée dès sa création. Après une sauvegarde planifiée, les plus anciennes
 laissent leur place si le quota de la VM est dépassé (worker.rotate).
 
 BACKUPD_SCHEDULER=0 désactive le planificateur (tests, nœud de secours).
@@ -26,7 +28,7 @@ import time
 import worker
 from logger import get_logger
 from security import build_policy
-from state import load
+from state import known_vmids, load
 
 SCHEDULES = ("none", "daily", "weekly")
 DEFAULT_AT = "02:00"
@@ -89,7 +91,12 @@ def tick(now: datetime.datetime | None = None) -> list[int]:
     """Un passage : met en file les sauvegardes échues ; renvoie leurs VMID."""
     now = now or datetime.datetime.now()
     queued = []
-    for res in worker.pve().resources():
+    resources = worker.pve().resources()
+    seen = {r.get("vmid") for r in resources}
+    for vmid in known_vmids():
+        if vmid not in seen:
+            worker.forget_scheduled(vmid)
+    for res in resources:
         vmid = res.get("vmid")
         if not isinstance(vmid, int) or res.get("template"):
             continue
