@@ -1,0 +1,95 @@
+# Géré depuis VPS-Nathan (ci/garde-deps.yml, déployé par scripts/garde-deps.py) ; modèle : Garde (Utils,
+# apps/garde/web/src/depsWorkflow.js), à régénérer depuis lui s'il change.
+# Veille des dépendances de Garde (Utils) : envoie l'inventaire npm et Python du dépôt.
+# Secret requis : GARDE_DEPS_TOKEN (Settings > Secrets and variables > Actions).
+name: Garde - dépendances
+
+on:
+  push:
+    paths: ['**/package-lock.json', '**/*requirements*.txt', '**/*requirements*.lock', '.github/workflows/garde-deps.yml']
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventaire:
+    # Branche par défaut seulement : c'est elle qui compte.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Envoyer l'inventaire à Garde
+        env:
+          GARDE_DEPS_URL: https://utils.nathanc.fr/garde/api/public/deps
+          GARDE_DEPS_TOKEN: ${{ secrets.GARDE_DEPS_TOKEN }}
+        run: |
+          cat > "$RUNNER_TEMP/garde-deps.cjs" <<'JS'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
+          if (!process.env.GARDE_DEPS_TOKEN) { console.error('Secret GARDE_DEPS_TOKEN manquant'); process.exit(1); }
+          // Lockfiles suivis par git : package-lock.json (npm), requirements*.txt|.lock à versions figées (Python).
+          const ls = (pattern) => execFileSync('git', ['ls-files', pattern], { encoding: 'utf8' })
+            .split('\n').filter((f) => f && !f.includes('node_modules/'));
+          const files = ls('*package-lock.json');
+          const pyFiles = [...ls('*requirements*.txt'), ...ls('*requirements*.lock')];
+          if (!files.length && !pyFiles.length) { console.log('Aucun lockfile'); process.exit(0); }
+          const nameFromKey = (k) => { const i = k.lastIndexOf('node_modules/'); return i < 0 ? null : k.slice(i + 13) || null; };
+          const fromRegistry = (e) => !e.link && !e.inBundle && (!e.resolved || (/^https?:\/\//.test(e.resolved)
+            && !/\.git(#|$)/.test(e.resolved) && !/^https?:\/\/(codeload\.)?github\.com\//.test(e.resolved)));
+          function inventory(lock) {
+            if (!lock || typeof lock.packages !== 'object' || !lock.packages) return null;
+            const byKey = new Map();
+            for (const [key, e] of Object.entries(lock.packages)) {
+              if (!nameFromKey(key) || !e || typeof e !== 'object') continue;
+              const n = e.name || nameFromKey(key);
+              if (!n || typeof e.version !== 'string' || !fromRegistry(e)) continue;
+              const cur = byKey.get(n + '@' + e.version);
+              if (cur) { if (cur.p.length < 3) cur.p.push(key); if (!e.dev) delete cur.d; continue; }
+              if (byKey.size >= 20000) break;
+              const pkg = { n, v: e.version, p: [key] };
+              if (e.dev) pkg.d = 1;
+              byKey.set(n + '@' + e.version, pkg);
+            }
+            const packages = [...byKey.values()].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : a.v < b.v ? -1 : 1));
+            return { hash: crypto.createHash('sha256').update(JSON.stringify(packages)).digest('hex'), packages };
+          }
+          // Python : seules les lignes « nom==version » comptent (sortie de pip-compile / uv pip compile).
+          function pyInventory(text, file) {
+            const byKey = new Map();
+            for (const raw of text.split('\n')) {
+              const m = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*==\s*([0-9][^\s;#\\]*)/.exec(raw);
+              if (!m) continue;
+              const n = m[1].toLowerCase().replace(/[-_.]+/g, '-');
+              const pkg = { n, v: m[3], p: [file] };
+              if (/(^|[^a-z])(dev|test)/i.test(file.split('/').pop())) pkg.d = 1;
+              byKey.set(n + '@' + m[3], pkg);
+            }
+            const packages = [...byKey.values()].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
+            if (!packages.length) return null;
+            return { ecosystem: 'pypi', hash: crypto.createHash('sha256').update(JSON.stringify(packages)).digest('hex'), packages };
+          }
+          (async () => {
+            let failed = false;
+            const jobs = [
+              ...files.map((file) => [file, inventory(JSON.parse(fs.readFileSync(file, 'utf8'))), 'format trop ancien (lockfileVersion 1)']),
+              ...pyFiles.map((file) => [file, pyInventory(fs.readFileSync(file, 'utf8'), file), 'aucune version figée (nom==version)']),
+            ];
+            for (const [file, inv, why] of jobs) {
+              if (!inv) { console.log(file + ' : ' + why + ', ignoré'); continue; }
+              const res = await fetch(process.env.GARDE_DEPS_URL, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', authorization: 'Bearer ' + process.env.GARDE_DEPS_TOKEN },
+                body: JSON.stringify({ deps: { repo: process.env.GITHUB_REPOSITORY, file, ...inv } }),
+              });
+              console.log(file + ' : ' + inv.packages.length + ' paquets, Garde HTTP ' + res.status);
+              if (!res.ok) failed = true;
+            }
+            process.exit(failed ? 1 : 0);
+          })().catch((err) => { console.error(err.message); process.exit(1); });
+          JS
+          node "$RUNNER_TEMP/garde-deps.cjs"
