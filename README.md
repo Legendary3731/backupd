@@ -239,6 +239,17 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
+### Dépendances : versions figées
+
+`requirements.txt` et `requirements-dev.txt` sont générés : chaque installation prend exactement les mêmes versions, et la veille des dépendances de Garde (GitHub Action `garde-deps.yml`, posée et tenue à jour depuis VPS-Nathan) les confronte chaque jour aux failles connues (base OSV). Les dépendances voulues s'écrivent dans `requirements.in` (et `requirements-dev.in`), puis on régénère, pour le Python de Proxmox VE (Debian 12, Python 3.11) :
+
+```
+uv pip compile --python-version 3.11 --python-platform x86_64-unknown-linux-gnu requirements.in -o requirements.txt
+uv pip compile --python-version 3.11 --python-platform x86_64-unknown-linux-gnu requirements-dev.in -o requirements-dev.txt
+```
+
+Mettre à jour une dépendance (faille signalée) : même commande avec `--upgrade-package <paquet>`, puis les tests.
+
 ### Script client
 Le script `backupctl` se trouve dans `/srv/scripts/backupd/backupctl` sur l'hôte. Il doit être rendu disponible dans la VM/CT (par exemple via un montage dans `/mnt/scripts`) et la clé d'accès et son identifiant doivent être placés dans `/etc/backupctl/credentials` (`XKEY=<clé>` et `XKEY_ID=<vmid>`, écrits par `keygen.sh`).
 
