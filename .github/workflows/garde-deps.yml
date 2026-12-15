@@ -55,20 +55,41 @@ jobs:
               if (e.dev) pkg.d = 1;
               byKey.set(n + '@' + e.version, pkg);
             }
+            // Directes (r) : déclarées par la racine ou un workspace, installées juste sous eux.
+            const directs = new Set();
+            for (const [key, e] of Object.entries(lock.packages)) if (!nameFromKey(key) && e)
+              for (const f of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) for (const n of Object.keys(e[f] || {})) directs.add(n);
+            for (const [key, e] of Object.entries(lock.packages)) {
+              const dir = nameFromKey(key);
+              if (!dir || !e || key.indexOf('node_modules/') !== key.lastIndexOf('node_modules/') || !directs.has(dir)) continue;
+              const pkg = byKey.get((e.name || dir) + '@' + e.version);
+              if (pkg) pkg.r = 1;
+            }
             const packages = [...byKey.values()].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : a.v < b.v ? -1 : 1));
             return { hash: crypto.createHash('sha256').update(JSON.stringify(packages)).digest('hex'), packages };
           }
           // Python : seules les lignes « nom==version » comptent (sortie de pip-compile / uv pip compile).
+          // Directe (r) : « # via -r requirements.in » (ou un .in, pyproject.toml, setup.py|cfg) ; fichier sans « # via » : toutes.
           function pyInventory(text, file) {
             const byKey = new Map();
+            let cur = null; let inVia = false; let sawVia = false;
             for (const raw of text.split('\n')) {
               const m = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*==\s*([0-9][^\s;#\\]*)/.exec(raw);
-              if (!m) continue;
+              if (!m) {
+                const c = /^\s*#\s*(.*)$/.exec(raw);
+                if (!c) { if (raw.trim()) cur = null; continue; }
+                let t = c[1].trim();
+                if (/^via\b/.test(t)) { sawVia = true; inVia = true; t = t.slice(3).trim(); } else if (!inVia) continue;
+                if (cur && /^-r\s|\.in$|pyproject\.toml|setup\.(py|cfg)/.test(t)) cur.r = 1;
+                continue;
+              }
               const n = m[1].toLowerCase().replace(/[-_.]+/g, '-');
               const pkg = { n, v: m[3], p: [file] };
               if (/(^|[^a-z])(dev|test)/i.test(file.split('/').pop())) pkg.d = 1;
               byKey.set(n + '@' + m[3], pkg);
+              cur = pkg; inVia = false;
             }
+            if (!sawVia) for (const pkg of byKey.values()) pkg.r = 1;
             const packages = [...byKey.values()].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
             if (!packages.length) return null;
             return { ecosystem: 'pypi', hash: crypto.createHash('sha256').update(JSON.stringify(packages)).digest('hex'), packages };
